@@ -442,7 +442,10 @@ typedef struct Request {
     size_t coff;                  /* Content buffer offset */
     size_t leftover;              /* Leftover bytes from earlier requests */
     Tcl_DString buffer;           /* Request and content buffer */
+    const char *parseError;        /* Static request rejection diagnostic */
+    size_t overlongLineLength;    /* Length of the last line exceeding maxline */
     char   savedChar;             /* Character potentially clobbered by null character */
+    bool   preHttp10;             /* Parsed without HTTP/1.x headers */
 
 } Request;
 
@@ -1379,6 +1382,7 @@ typedef struct _NsHttpChunk {
 #define NS_HTTP_HEADERS_PENDING    (1u<<10)
 #define NS_HTTP_PARTIAL_RESULTS    (1u<<11)
 #define NS_HTTP_OUTPUT_ERROR       (1u<<12)
+#define NS_HTTP_CANCELLED          (1u<<13)
 
 /*
  * Definition of validity exceptions for accepting invalid peer certificates
@@ -1725,6 +1729,8 @@ NS_EXTERN void NsSockaddrSort(const struct sockaddr *const *addresses,
  */
 
 typedef struct Ns_DnsRequest Ns_DnsRequest;
+NS_EXTERN Ns_DnsStatus NsGetAddrByHostStatus(Tcl_DString *dsPtr, const char *host, bool all)
+    NS_GNUC_NONNULL(1,2);
 NS_EXTERN bool NsDnsGetCached(const char *host, Tcl_DString *dsPtr,
                               Ns_Time *waitPtr, bool *cacheEnabledPtr) NS_GNUC_NONNULL(1,2,3,4);
 NS_EXTERN bool NsDnsStart(const char *host, Tcl_DString *dsPtr,
@@ -1973,6 +1979,10 @@ NS_EXTERN size_t NsDriversOfType(Ns_DList *dlPtr, const char *type)
 
 NS_EXTERN void NsDriverMapVirtualServers(void);
 
+NS_EXTERN void NsDriverAppendRequestLimitDiagnostic(Tcl_DString *dsPtr, const Sock *sockPtr,
+                                                     unsigned int flags)
+    NS_GNUC_NONNULL(1,2);
+
 NS_EXTERN ssize_t NsDriverRecv(Sock *sockPtr, struct iovec *bufs, int nbufs, Ns_Time *timeoutPtr)
     NS_GNUC_NONNULL(1,2);
 
@@ -2211,6 +2221,8 @@ NS_EXTERN int NsConnParseRange(Ns_Conn *conn, const char *type,
 /*
  * request.c
  */
+NS_EXTERN Ns_ReturnCode NsParseRequest(Ns_Request *request, const char *line, size_t len,
+                                      const char **reasonPtr);
 NS_EXTERN void NsParseAcceptEncoding(double version, const char *hdr, bool *gzipAcceptPtr, bool *brotliAcceptPtr)
     NS_GNUC_NONNULL(2,3,4);
 
@@ -2454,6 +2466,10 @@ NS_EXTERN void NsUnblockSignal(int signal);
 /*
  * url.c
  */
+NS_EXTERN char *NsUrlPathDecodeQuiet(Tcl_DString *dsPtr, const char *urlSegment,
+                                     Tcl_Encoding encoding)
+    NS_GNUC_NONNULL(1,2);
+
 NS_EXTERN bool NsUrlEncodingCheck(const char *msg, const char *inputStr, TCL_SIZE_T inputLength,
                                   Tcl_DString *repairPtr, bool *controlsPtr, const char *repairHint)
     NS_GNUC_NONNULL(1,2);

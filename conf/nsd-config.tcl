@@ -132,8 +132,10 @@ ns_section ns/parameters {
     #
     # Log writer and mutex diagnostics
     #
-    #ns_param    asynclogwriter     false    ;# default: true; offload log-file writes to the asynchronous writer
-    #ns_param    mutexlocktrace     true     ;# default: false; report mutex waits above 100ms to stderr
+    #ns_param    asynclogwriter              false  ;# default: true; offload log-file writes to the asynchronous writer
+    #ns_param    asynclogwriterbatchsize     64kB   ;# default: 0 (disabled); maximum staging buffer
+    #ns_param    asynclogwriterflushinterval 10ms   ;# default: 10ms; maximum collection time per batch
+    #ns_param    mutexlocktrace              true   ;# default: false; report mutex waits above 100ms to stderr
 
     #
     # Log settings (systemlog aka nsd.log, former error.log)
@@ -548,6 +550,29 @@ ns_section ns/servers {
     ns_param default $serverprettyname
 }
 
+# source: nsd-config.d/60-server-default-module-nsmarkdown.tcl
+#---------------------------------------------------------------------
+# Server-side Markdown support -- optional module "nsmarkdown"
+#---------------------------------------------------------------------
+# README.md and NEWS.md are installed in pages/doc unconditionally.
+# Fastpath serves the originals as text/markdown when nsmarkdown is absent.
+set markdownFile [file join [ns_info bindir] nsmarkdown.so]
+if {[file isfile $markdownFile] && [file readable $markdownFile]} {
+    ns_section ns/server/default/modules {
+        ns_param nsmarkdown $markdownFile
+    }
+}
+
+# Register only Markdown URLs: existing HTML manuals and assets use fastpath.
+ns_section ns/server/default/tcl {
+    ns_param initcmds {
+        set markdownDocRoot [file join [ns_server pagedir] doc]
+        if {[info commands ns_register_markdown_docs] ne "" && [file isdirectory $markdownDocRoot]} {
+            ns_register_markdown_docs $markdownDocRoot /doc
+        }
+    }
+}
+
 # source: nsd-config.d/60-server-default.tcl
 ########################################################################
 #
@@ -705,7 +730,7 @@ ns_section ns/server/default/httpclient {
         #ns_param validationException {accept self-signed-certificate}
 
         # Accept all validation errors from any IP address (like disabled validation, but collects certificates)
-        #ns_param validationException {accept *}
+        ns_param validationException {accept *}
     }
 
     #
@@ -721,9 +746,11 @@ ns_section ns/server/default/httpclient {
 }
 
 ns_section ns/server/default/tcl {
-    ns_param nsvbuckets    16       ;# default: 8
-    ns_param nsvrwlocks    false    ;# default: true
-    ns_param library       modules/tcl
+    ns_param nsvbuckets     16       ;# default: 8
+    ns_param nsvrwlocks     false    ;# default: true
+    #ns_param memoizecache 10MB      ;# default: 10MB
+    ns_param memoizetimeout 2m       ;# when not set, no timeout, potential lock
+    ns_param library        modules/tcl
     #
     # Example for initcmds (to be executed, when this server is fully initialized).
     #

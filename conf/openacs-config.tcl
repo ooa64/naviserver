@@ -395,6 +395,9 @@ ns_section ns/parameters {
     #------------------------------------------------------------------
 
     #ns_param    asynclogwriter     false    ;# default: true; offload log-file writes to the asynchronous writer
+    #ns_param    asynclogwriterbatchsize     64kB  ;# default: 0 (disabled); maximum staging buffer
+    #ns_param    asynclogwriterflushinterval 10ms  ;# default: 10ms; maximum collection time per batch
+
     #ns_param    mutexlocktrace     true     ;# default: false; report mutex waits above 100ms to stderr
 
     #------------------------------------------------------------------
@@ -461,12 +464,19 @@ ns_section ns/reverseproxymode {
 }
 
 #
-# In case, a docker mapping is provided, source it to make it
-# accessible during configuration. The mapping file is a Tcl script
-# providing at least the Tcl dict ::docker::containerMapping
-# containing the docker mapping. A dict key like "8080/tcp" (internal
-# port) will return a dict containing the keys "host", "port" and
-# "proto" (e.g. proto https host 192.168.1.192 port 58115).
+# docker-setup.tcl generates /scripts/docker-dict.tcl from Docker's
+# published port bindings. Source it before configuring the drivers.
+# ::docker::containerMapping is a list of label/binding pairs. A label
+# such as "8080/tcp" names a container port and transport and may occur
+# more than once. Each binding contains "host", "port" and "proto".
+# The generated script also defines two helpers:
+#   ::docker::map_external_address_to_server server port
+#     Returns an ns_set mapping the server to the published Host values
+#     for the container's TCP port. IPv6 literals are bracketed.
+#   ::docker::external_port port ?transport?
+#     Returns a published port for the container port and transport,
+#     or an empty string if there is no mapping. Transport defaults to tcp.
+# https://github.com/gustafn/docker-ns/tree/main/openacs/scripts
 #
 if {[file exists /scripts/docker-dict.tcl]} {
     source /scripts/docker-dict.tcl
@@ -494,38 +504,6 @@ foreach domainname $hostname {
 foreach address $ipaddress {
     if {[ns_ip inany $address]} continue
     ns_set put $server_set $server $address
-}
-
-if {[namespace exists ::docker] && [info commands ::docker::map_to_server] eq ""} {
-    #
-    # Docker support: determine externally visible host:port mappings.
-    #
-    # When NaviServer runs inside a container, ports are often published on the
-    # Docker host with a (potentially different) external address and port.
-    # The returned mappings can be used to whitelist additional Host header
-    # values (e.g., "host:port") for a given server configuration.
-    #
-    # Legacy implementation for setups where the docker environment does not
-    # provide this helper.
-    #
-    proc ::docker::map_external_address_to_server {server port} {
-        set label "$port/tcp"
-        set s [ns_set create]
-        if {$port eq ""
-            || ![info exists ::docker::containerMapping]
-            || ![dict exists $::docker::containerMapping $label]
-        } {
-            return $s
-        }
-        foreach {k info} $::docker::containerMapping {
-            if {$k ne $label} continue
-            set host    [dict get $info host]
-            set pubport [dict get $info port]
-            if {[ns_ip valid $host] && [ns_ip inany $host]} continue
-            ns_set put $s $server ${host}:${pubport}
-        }
-        return $s
-    }
 }
 
 #
@@ -648,7 +626,9 @@ if {[info exists httpport] && $httpport ne ""} {
     # configurations.
     #
     ns_section -set $server_set ns/module/http/servers {}
-    if {[namespace exists ::docker]} {
+    # docker-setup.tcl supplies this helper through /scripts/docker-dict.tcl.
+    # https://github.com/gustafn/docker-ns/tree/main/openacs/scripts
+    if {[info commands ::docker::map_external_address_to_server] ne ""} {
         ns_section -set [::docker::map_external_address_to_server $server $httpport] ns/module/http/servers {}
     }
     #ns_log notice ns_configsection [ns_set format [ns_configsection ns/module/http/servers]]
@@ -776,7 +756,9 @@ if {[info exists httpsport] && $httpsport ne ""} {
     # configurations.
     #
     ns_section -set $server_set ns/module/https/servers {}
-    if {[namespace exists ::docker]} {
+    # docker-setup.tcl supplies this helper through /scripts/docker-dict.tcl.
+    # https://github.com/gustafn/docker-ns/tree/main/openacs/scripts
+    if {[info commands ::docker::map_external_address_to_server] ne ""} {
         ns_section -set [::docker::map_external_address_to_server $server $httpsport] ns/module/https/servers {}
     }
 }
@@ -1270,6 +1252,12 @@ ns_section ns/server/$server/tcl {
     # ns_param	nsvrwlocks      false    ;# default: true
 
     #------------------------------------------------------------------
+    # ns:memoize cache default settings
+    #------------------------------------------------------------------
+    #ns_param memoizecache 10MB   ;# default: 10MB
+    ns_param memoizetimeout 2m    ;# when not set, no timeout, potential lock
+    
+    #------------------------------------------------------------------
     # Server initialization (executed, when server is up)
     #------------------------------------------------------------------
     # ns_param initcmds {
@@ -1367,7 +1355,7 @@ ns_section ns/server/$server/httpclient {
         #ns_param validationException {accept self-signed-certificate}
 
         # Accept all validation errors from any IP address (like disabled validation, but collects certificates)
-        #ns_param validationException {accept *}
+        ns_param validationException {accept *}
     }
 
     #------------------------------------------------------------------
@@ -1589,6 +1577,19 @@ ns_section ns/server/$server/module/nslog {
     ns_param rollfmt      %Y-%m-%d
 }
 
+
+# source: openacs-config.d/60-server-openacs-module-nsmarkdown.tcl
+#---------------------------------------------------------------------
+# Server-side Markdown support -- optional module "nsmarkdown"
+#---------------------------------------------------------------------
+# Load automatically when installed, as in nsd-config. No servermodules
+# setting is required. OpenACS retains its own documentation URL handling.
+set markdownFile [file join [ns_info bindir] nsmarkdown.so]
+if {[file isfile $markdownFile] && [file readable $markdownFile]} {
+    ns_section ns/server/$server/modules {
+        ns_param nsmarkdown $markdownFile
+    }
+}
 
 # source: openacs-config.d/60-server-openacs-module-nspam.tcl
 #---------------------------------------------------------------------

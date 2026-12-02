@@ -38,7 +38,7 @@ extern int h_errno;
 #endif
 
 
-typedef bool (GetProc)(Tcl_DString *dsPtr, const char *key);
+typedef Ns_DnsStatus (GetProc)(Tcl_DString *dsPtr, const char *key);
 
 #if defined(HAVE_IPV6) && defined(HAVE_GETADDRINFO)
 typedef struct DnsJob DnsJob;
@@ -76,14 +76,20 @@ static void DnsFreeJob(DnsJob *jobPtr) NS_GNUC_NONNULL(1);
  * Static functions defined in this file
  */
 
-static GetProc GetAddr;
+static GetProc GetAddrStatus;
 static GetProc GetHost;
+#if defined(HAVE_IPV6) || defined(HAVE_GETNAMEINFO) || defined(HAVE_GETADDRINFO)
+static Ns_DnsStatus GaiStatus(int result, bool forward);
+#endif
+#if !defined(HAVE_IPV6) && (!defined(HAVE_GETNAMEINFO) || !defined(HAVE_GETADDRINFO))
+static Ns_DnsStatus HostEntStatus(int result);
+#endif
 #ifdef HAVE_IPV6
-static bool GetAddrFamily(Tcl_DString *dsPtr, const char *host, int family)
+static Ns_DnsStatus GetAddrFamily(Tcl_DString *dsPtr, const char *host, int family)
     NS_GNUC_NONNULL(1,2);
 #endif
 static void DnsInitAsync(void);
-static bool DnsGet(GetProc *getProc, Tcl_DString *dsPtr,
+static Ns_DnsStatus DnsGet(GetProc *getProc, Tcl_DString *dsPtr,
                    Ns_Cache *cache, const char *key, bool all)
     NS_GNUC_NONNULL(1,2,4);
 
@@ -163,8 +169,27 @@ NsConfigDNS(void)
  *----------------------------------------------------------------------
  */
 
-bool
-Ns_GetHostByAddr(Tcl_DString *dsPtr, const char *addr)
+
+/*
+ *----------------------------------------------------------------------
+ *
+ * Ns_GetHostByAddrStatus --
+ *
+ *      Look up the hostname for a peer address using the reverse DNS cache.
+ *
+ * Results:
+ *      NS_DNS_FOUND and the hostname is appended to dsPtr on success.
+ *      NS_DNS_NOT_FOUND, NS_DNS_TEMPFAIL, or NS_DNS_ERROR otherwise;
+ *      dsPtr is unchanged on failure.
+ *
+ * Side effects:
+ *      Successful results may be cached. Resolver failures may be logged.
+ *
+ *----------------------------------------------------------------------
+ */
+
+Ns_DnsStatus
+Ns_GetHostByAddrStatus(Tcl_DString *dsPtr, const char *addr)
 {
     NS_NONNULL_ASSERT(dsPtr != NULL);
     NS_NONNULL_ASSERT(addr != NULL);
@@ -173,22 +198,30 @@ Ns_GetHostByAddr(Tcl_DString *dsPtr, const char *addr)
 }
 
 bool
-Ns_GetAddrByHost(Tcl_DString *dsPtr, const char *host)
+Ns_GetHostByAddr(Tcl_DString *dsPtr, const char *addr)
+{
+    return Ns_GetHostByAddrStatus(dsPtr, addr) == NS_DNS_FOUND;
+}
+
+Ns_DnsStatus
+NsGetAddrByHostStatus(Tcl_DString *dsPtr, const char *host, bool all)
 {
     NS_NONNULL_ASSERT(dsPtr != NULL);
     NS_NONNULL_ASSERT(host != NULL);
 
-    return DnsGet(GetAddr, dsPtr, addrCache, host, NS_FALSE);
+    return DnsGet(GetAddrStatus, dsPtr, addrCache, host, all);
 }
 
+bool
+Ns_GetAddrByHost(Tcl_DString *dsPtr, const char *host)
+{
+    return NsGetAddrByHostStatus(dsPtr, host, NS_FALSE) == NS_DNS_FOUND;
+}
 
 bool
 Ns_GetAllAddrByHost(Tcl_DString *dsPtr, const char *host)
 {
-    NS_NONNULL_ASSERT(dsPtr != NULL);
-    NS_NONNULL_ASSERT(host != NULL);
-
-    return DnsGet(GetAddr, dsPtr, addrCache, host, NS_TRUE);
+    return NsGetAddrByHostStatus(dsPtr, host, NS_TRUE) == NS_DNS_FOUND;
 }
 
 
@@ -654,13 +687,33 @@ NsDnsCancel(Ns_DnsRequest *requestPtr)
 #endif /* HAVE_IPV6 && HAVE_GETADDRINFO */
 
 
-static bool
+
+
+
+
+/*
+ *----------------------------------------------------------------------
+ *
+ * DnsGet --
+ *
+ *      Resolve a name or address, using the supplied cache when enabled.
+ *
+ * Results:
+ *      The lookup status. A cache wait timeout returns NS_DNS_TEMPFAIL.
+ *
+ * Side effects:
+ *      Appends the result only on success and may populate the cache.
+ *
+ *----------------------------------------------------------------------
+ */
+
+static Ns_DnsStatus
 DnsGet(GetProc *getProc, Tcl_DString *dsPtr, Ns_Cache *cache, const char *key, bool all)
 {
     Tcl_DString ds;
     Ns_Time     t;
     int         isNew;
-    bool        success;
+    Ns_DnsStatus status;
 
     NS_NONNULL_ASSERT(getProc != NULL);
     NS_NONNULL_ASSERT(dsPtr != NULL);
@@ -672,7 +725,7 @@ DnsGet(GetProc *getProc, Tcl_DString *dsPtr, Ns_Cache *cache, const char *key, b
 
     Tcl_DStringInit(&ds);
     if (cache == NULL) {
-        success = (*getProc)(&ds, key);
+        status = (*getProc)(&ds, key);
     } else {
         Ns_Entry   *entry;
 
@@ -684,14 +737,14 @@ DnsGet(GetProc *getProc, Tcl_DString *dsPtr, Ns_Cache *cache, const char *key, b
         if (entry == NULL) {
             Ns_CacheUnlock(cache);
             Ns_Log(Notice, "dns: timeout waiting for concurrent update");
-            success = NS_FALSE;
+            status = NS_DNS_TEMPFAIL;
 
         } else {
             if (isNew != 0) {
                 Ns_CacheUnlock(cache);
-                success = (*getProc)(&ds, key);
+                status = (*getProc)(&ds, key);
                 Ns_CacheLock(cache);
-                if (!success) {
+                if (status != NS_DNS_FOUND) {
                     Ns_CacheDeleteEntry(entry);
                 } else {
                     Ns_Time endTime, diffTime;
@@ -708,15 +761,15 @@ DnsGet(GetProc *getProc, Tcl_DString *dsPtr, Ns_Cache *cache, const char *key, b
             } else {
                 Tcl_DStringAppend(&ds, Ns_CacheGetValue(entry),
                                   (TCL_SIZE_T)Ns_CacheGetSize(entry));
-                success = NS_TRUE;
+                status = NS_DNS_FOUND;
             }
             Ns_CacheUnlock(cache);
         }
 
     }
 
-    if (success) {
-        if (getProc == GetAddr && !all) {
+    if (status == NS_DNS_FOUND) {
+        if (getProc == GetAddrStatus && !all) {
             /*
              * When "all" is not specified for a GetAddr() call,
              * return just the first address.
@@ -732,9 +785,78 @@ DnsGet(GetProc *getProc, Tcl_DString *dsPtr, Ns_Cache *cache, const char *key, b
     }
     Tcl_DStringFree(&ds);
 
-    return success;
+    return status;
 }
 
+
+#if defined(HAVE_IPV6) || defined(HAVE_GETNAMEINFO) || defined(HAVE_GETADDRINFO)
+/*
+ *----------------------------------------------------------------------
+ *
+ * GaiStatus --
+ *
+ *      Translate a getaddrinfo() or getnameinfo() result into a lookup status.
+ *
+ * Results:
+ *      The corresponding Ns_DnsStatus value.
+ *
+ * Side effects:
+ *      None.
+ *
+ *----------------------------------------------------------------------
+ */
+
+static Ns_DnsStatus
+GaiStatus(int result, bool forward)
+{
+#ifndef EAI_NODATA
+    (void)forward;
+#endif
+    if (result == 0) {
+        return NS_DNS_FOUND;
+    }
+    if (result == EAI_NONAME
+#ifdef EAI_NODATA
+        || (forward && result == EAI_NODATA)
+#endif
+        ) {
+        return NS_DNS_NOT_FOUND;
+    }
+    if (result == EAI_AGAIN) {
+        return NS_DNS_TEMPFAIL;
+    }
+    return NS_DNS_ERROR;
+}
+#endif
+
+#if !defined(HAVE_IPV6) && (!defined(HAVE_GETNAMEINFO) || !defined(HAVE_GETADDRINFO))
+/*
+ *----------------------------------------------------------------------
+ *
+ * HostEntStatus --
+ *
+ *      Translate a legacy h_errno value after a reverse lookup failure.
+ *
+ * Results:
+ *      NS_DNS_NOT_FOUND, NS_DNS_TEMPFAIL, or NS_DNS_ERROR.
+ *
+ * Side effects:
+ *      None.
+ *
+ *----------------------------------------------------------------------
+ */
+static Ns_DnsStatus
+HostEntStatus(int result)
+{
+    if (result == HOST_NOT_FOUND || result == NO_DATA) {
+        return NS_DNS_NOT_FOUND;
+    }
+    if (result == TRY_AGAIN) {
+        return NS_DNS_TEMPFAIL;
+    }
+    return NS_DNS_ERROR;
+}
+#endif
 
 /**********************************************************************
  * Begin IPv6
@@ -748,8 +870,7 @@ DnsGet(GetProc *getProc, Tcl_DString *dsPtr, Ns_Cache *cache, const char *key, b
  *      Perform the actual lookup by host or address.
  *
  * Results:
- *      If a name can be found, the function returns NS_TRUE;
- *      otherwise, it returns NS_FALSE.
+ *      Return the DNS lookup status.
  *
  * Side effects:
  *      Result is appended to dsPtr.
@@ -757,13 +878,13 @@ DnsGet(GetProc *getProc, Tcl_DString *dsPtr, Ns_Cache *cache, const char *key, b
  *----------------------------------------------------------------------
  */
 
-static bool
+static Ns_DnsStatus
 GetHost(Tcl_DString *dsPtr, const char *addr)
 {
     int    r;
     struct sockaddr_storage sa;
     struct sockaddr        *saPtr = (struct sockaddr *)&sa;
-    bool   success = NS_FALSE;
+    Ns_DnsStatus status = NS_DNS_ERROR;
 
     sa.ss_family = AF_UNSPEC;
     r = ns_inet_pton(saPtr, addr);
@@ -778,6 +899,7 @@ GetHost(Tcl_DString *dsPtr, const char *addr)
                           buf, sizeof(buf),
                           NULL, 0, NI_NAMEREQD);
         if (err != 0) {
+            status = GaiStatus(err, NS_FALSE);
             switch (err) {
 #if defined(EAI_SYSTEM)
             case EAI_SYSTEM:
@@ -798,15 +920,15 @@ GetHost(Tcl_DString *dsPtr, const char *addr)
             }
         } else {
             Tcl_DStringAppend(dsPtr, buf, TCL_INDEX_NONE);
-            success = NS_TRUE;
+            status = NS_DNS_FOUND;
         }
     }
 
-    return success;
+    return status;
 }
 
-static bool
-GetAddr(Tcl_DString *dsPtr, const char *host)
+static Ns_DnsStatus
+GetAddrStatus(Tcl_DString *dsPtr, const char *host)
 {
     return GetAddrFamily(dsPtr, host, AF_UNSPEC);
 }
@@ -823,21 +945,21 @@ GetAddr(Tcl_DString *dsPtr, const char *host)
  *      A missing family is expected during racing and is logged at Debug.
  *
  * Results:
- *      NS_TRUE when addresses were found, NS_FALSE otherwise.
+ *      Return the DNS lookup status.
  *
  * Side effects:
  *      Appends numeric addresses to dsPtr.
  *
  *----------------------------------------------------------------------
  */
-static bool
+static Ns_DnsStatus
 GetAddrFamily(Tcl_DString *dsPtr, const char *host, int family)
 {
     struct       addrinfo  hints;
     const struct addrinfo *ptr;
     struct       addrinfo *res;
     int          result;
-    bool         success = NS_FALSE;
+    Ns_DnsStatus status;
 
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = family;
@@ -845,6 +967,7 @@ GetAddrFamily(Tcl_DString *dsPtr, const char *host, int family)
     hints.ai_socktype = SOCK_STREAM;
 
     result = getaddrinfo(host, NULL, &hints, &res);
+    status = result == 0 ? NS_DNS_ERROR : GaiStatus(result, NS_TRUE);
     switch (result) {
     case 0:
         ptr = res;
@@ -862,7 +985,7 @@ GetAddrFamily(Tcl_DString *dsPtr, const char *host, int family)
                 Ns_Log(Error, "dns: getaddrinfo failed for %s: unknown address family %d",
                        host, ptr->ai_family);
 
-                success = NS_FALSE;
+                status = NS_DNS_ERROR;
                 break;
             } else {
                 char ipString[NS_IPADDR_SIZE];
@@ -870,7 +993,7 @@ GetAddrFamily(Tcl_DString *dsPtr, const char *host, int family)
                 Tcl_DStringAppendElement(dsPtr,
                                          ns_inet_ntop(ptr->ai_addr, ipString, sizeof(ipString)));
 
-                success = NS_TRUE;
+                status = NS_DNS_FOUND;
                 ptr = ptr->ai_next;
             }
         }
@@ -895,7 +1018,7 @@ GetAddrFamily(Tcl_DString *dsPtr, const char *host, int family)
         break;
     }
 
-    return success;
+    return status;
 }
 
 #else
@@ -913,8 +1036,7 @@ GetAddrFamily(Tcl_DString *dsPtr, const char *host, int family)
  *      waiting on a condition and not mutex spin waiting.
  *
  * Results:
- *      If a name can be found, the function returns NS_TRUE;
- *      otherwise, it returns NS_FALSE.
+ *      Return the DNS lookup status.
  *
  * Side effects:
  *      Result is appended to dsPtr.
@@ -924,13 +1046,13 @@ GetAddrFamily(Tcl_DString *dsPtr, const char *host, int family)
 
 #if defined(HAVE_GETNAMEINFO)
 
-static bool
+static Ns_DnsStatus
 GetHost(Tcl_DString *dsPtr, const char *addr)
 {
     struct sockaddr_in sa;
     char buf[NI_MAXHOST];
     int result;
-    bool status = NS_FALSE;
+    Ns_DnsStatus status = NS_DNS_ERROR;
 #ifndef HAVE_MTSAFE_DNS
     Ns_CsEnter(&getDNScs);
 #endif
@@ -946,9 +1068,9 @@ GetHost(Tcl_DString *dsPtr, const char *addr)
     result = getnameinfo((const struct sockaddr *) &sa,
                          sizeof(struct sockaddr_in), buf, sizeof(buf),
                          NULL, 0u, NI_NAMEREQD);
+    status = GaiStatus(result, NS_FALSE);
     if (result == 0) {
         Ns_DStringAppend(dsPtr, buf);
-        status = NS_TRUE;
     } else if (result == EAI_SYSTEM) {
         Ns_Log(Warning, "dns: getnameinfo failed: %s (%s)",
                strerror(errno), addr);
@@ -969,23 +1091,24 @@ GetHost(Tcl_DString *dsPtr, const char *addr)
 
 #elif defined(HAVE_GETHOSTBYADDR_R)
 
-static bool
+static Ns_DnsStatus
 GetHost(Tcl_DString *dsPtr, const char *addr)
 {
     struct hostent he, *hePtr;
     struct sockaddr_in sa;
     char buf[2048];
     int h_errnop;
-    bool status = NS_FALSE;
+    Ns_DnsStatus status = NS_DNS_ERROR;
 
     sa.sin_addr.s_addr = inet_addr(addr);
     hePtr = gethostbyaddr_r((char *) &sa.sin_addr, sizeof(struct in_addr),
                 AF_INET, &he, buf, sizeof(buf), &h_errnop);
     if (hePtr == NULL) {
+        status = HostEntStatus(h_errnop);
         LogError("gethostbyaddr_r", h_errnop);
     } else if (he.h_name != NULL) {
         Ns_DStringAppend(dsPtr, he.h_name);
-        status = NS_TRUE;
+        status = NS_DNS_FOUND;
     }
     return status;
 }
@@ -1004,11 +1127,11 @@ GetHost(Tcl_DString *dsPtr, const char *addr)
 #define INADDR_NONE (-1)
 #endif
 
-static bool
+static Ns_DnsStatus
 GetHost(Tcl_DString *dsPtr, const char *addr)
 {
     struct sockaddr_in sa;
-    bool status = NS_FALSE;
+    Ns_DnsStatus status = NS_DNS_ERROR;
 
     sa.sin_addr.s_addr = inet_addr(addr);
     if (sa.sin_addr.s_addr != INADDR_NONE) {
@@ -1018,10 +1141,11 @@ GetHost(Tcl_DString *dsPtr, const char *addr)
         he = gethostbyaddr((char *) &sa.sin_addr,
                            sizeof(struct in_addr), AF_INET);
         if (he == NULL) {
+            status = HostEntStatus(h_errno);
             LogError("gethostbyaddr", h_errno);
         } else if (he->h_name != NULL) {
             Ns_DStringAppend(dsPtr, he->h_name);
-            status = NS_TRUE;
+            status = NS_DNS_FOUND;
         }
         Ns_CsLeave(&getDNScs);
     }
@@ -1031,13 +1155,13 @@ GetHost(Tcl_DString *dsPtr, const char *addr)
 
 
 #if defined(HAVE_GETADDRINFO)
-static bool
-GetAddr(Tcl_DString *dsPtr, const char *host)
+static Ns_DnsStatus
+GetAddrStatus(Tcl_DString *dsPtr, const char *host)
 {
     struct addrinfo  hints;
     struct addrinfo *res, *ptr;
     int              result;
-    bool             status = NS_FALSE;
+    Ns_DnsStatus     status = NS_DNS_ERROR;
 #ifndef HAVE_MTSAFE_DNS
 
     Ns_CsEnter(&getDNScs);
@@ -1048,6 +1172,9 @@ GetAddr(Tcl_DString *dsPtr, const char *host)
     hints.ai_socktype = SOCK_STREAM;
 
     result = getaddrinfo(host, NULL, &hints, &res);
+    if (result != 0) {
+        status = GaiStatus(result, NS_TRUE);
+    }
     if (result == 0) {
         ptr = res;
         while (ptr != NULL) {
@@ -1055,7 +1182,7 @@ GetAddr(Tcl_DString *dsPtr, const char *host)
 
             ns_inet_ntop(ptr->ai_addr, ipString, sizeof(ipString));
             Tcl_DStringAppendElement(dsPtr, ipString);
-            status = NS_TRUE;
+            status = NS_DNS_FOUND;
             ptr = ptr->ai_next;
         }
         freeaddrinfo(res);
@@ -1078,18 +1205,22 @@ GetAddr(Tcl_DString *dsPtr, const char *host)
 
 #elif defined(HAVE_GETHOSTBYNAME_R)
 
-static bool
-GetAddr(Tcl_DString *dsPtr, const char *host)
+static Ns_DnsStatus
+GetAddrStatus(Tcl_DString *dsPtr, const char *host)
 {
     struct in_addr ia, *ptr;
     char buf[2048];
     int result = 0;
     int h_errnop = 0;
-    bool status = NS_FALSE;
+    Ns_DnsStatus status = NS_DNS_ERROR;
 #if defined(HAVE_GETHOSTBYNAME_R_6) || defined(HAVE_GETHOSTBYNAME_R_5)
     struct hostent he;
+#ifdef HAVE_GETHOSTBYNAME_R_6
+    struct hostent *res;
+#endif
 #endif
 #ifdef HAVE_GETHOSTBYNAME_R_3
+    struct hostent he;
     struct hostent_data data;
 #endif
 
@@ -1098,6 +1229,9 @@ GetAddr(Tcl_DString *dsPtr, const char *host)
 
 #if defined(HAVE_GETHOSTBYNAME_R_6)
     result = gethostbyname_r(host, &he, buf, sizeof(buf), &res, &h_errnop);
+    if (result == 0 && res == NULL) {
+        result = -1;
+    }
 #elif defined(HAVE_GETHOSTBYNAME_R_5)
     {
       struct hostent *res;
@@ -1113,6 +1247,9 @@ GetAddr(Tcl_DString *dsPtr, const char *host)
 #endif
 
     if (result != 0) {
+        if (h_errnop != 0) {
+            status = HostEntStatus(h_errnop);
+        }
         LogError("gethostbyname_r", h_errnop);
     } else {
         int i = 0;
@@ -1122,8 +1259,8 @@ GetAddr(Tcl_DString *dsPtr, const char *host)
              * HAVE_GETADDRINFO.
              */
             ia.s_addr = ptr->s_addr;
-            Tcl_DStringAppendElement(dsPtr, ns_inet_ntoa((struct sockaddr *)(ptr->ai_addr)));
-            status = NS_TRUE;
+            Tcl_DStringAppendElement(dsPtr, inet_ntoa(ia));
+            status = NS_DNS_FOUND;
         }
     }
     return status;
@@ -1139,16 +1276,17 @@ GetAddr(Tcl_DString *dsPtr, const char *host)
  * the same time.
  */
 
-static bool
-GetAddr(Tcl_DString *dsPtr, const char *host)
+static Ns_DnsStatus
+GetAddrStatus(Tcl_DString *dsPtr, const char *host)
 {
     struct hostent *he;
     struct in_addr ia, *ptr;
-    bool status = NS_FALSE;
+    Ns_DnsStatus status = NS_DNS_ERROR;
 
     Ns_CsEnter(&getDNScs);
     he = gethostbyname(host);
     if (he == NULL) {
+        status = HostEntStatus(h_errno);
         LogError("gethostbyname", h_errno);
     } else {
         int i = 0;
@@ -1158,8 +1296,8 @@ GetAddr(Tcl_DString *dsPtr, const char *host)
              * HAVE_GETADDRINFO.
              */
             ia.s_addr = ptr->s_addr;
-            Tcl_DStringAppendElement(dsPtr, ns_inet_ntoa((struct sockaddr *)(ptr->ai_addr)));
-            status = NS_TRUE;
+            Tcl_DStringAppendElement(dsPtr, inet_ntoa(ia));
+            status = NS_DNS_FOUND;
         }
     }
     Ns_CsLeave(&getDNScs);

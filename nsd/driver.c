@@ -76,25 +76,31 @@ typedef struct {
 } SpoolerStateMap;
 
 
+#define SINGLETON_HEADER(name, extract) \
+    { name, extract, "request header field \"" name "\" is provided more than once" }
+
 const struct {
     const char     *name;
     NsExtractedHeaderIndex  extract;
+    const char     *duplicateError;
 } singletonRequestHeaderFields[] = {
-    { "authorization",       NS_EXTRACTED_HEADER_AUTHORIZATION},
-    { "content-length",      NS_EXTRACTED_HEADER_CONTENT_LENGTH},
-    { "content-type",        NS_EXTRACTED_NONE},
-    { "expect",              NS_EXTRACTED_HEADER_EXPECT},
-    { "host",                NS_EXTRACTED_HEADER_HOST},
-    { "if-match",            NS_EXTRACTED_NONE},
-    { "if-modified-since",   NS_EXTRACTED_NONE},
-    { "if-none-match",       NS_EXTRACTED_NONE},
-    { "if-range",            NS_EXTRACTED_NONE},
-    { "if-unmodified-since", NS_EXTRACTED_NONE},
-    { "origin",              NS_EXTRACTED_NONE},
-    { "transfer-encoding",   NS_EXTRACTED_NONE },
-    { "upgrade",             NS_EXTRACTED_NONE},
-    { "user-agent",          NS_EXTRACTED_NONE}
+    SINGLETON_HEADER("authorization", NS_EXTRACTED_HEADER_AUTHORIZATION),
+    SINGLETON_HEADER("content-length", NS_EXTRACTED_HEADER_CONTENT_LENGTH),
+    SINGLETON_HEADER("content-type", NS_EXTRACTED_NONE),
+    SINGLETON_HEADER("expect", NS_EXTRACTED_HEADER_EXPECT),
+    SINGLETON_HEADER("host", NS_EXTRACTED_HEADER_HOST),
+    SINGLETON_HEADER("if-match", NS_EXTRACTED_NONE),
+    SINGLETON_HEADER("if-modified-since", NS_EXTRACTED_NONE),
+    SINGLETON_HEADER("if-none-match", NS_EXTRACTED_NONE),
+    SINGLETON_HEADER("if-range", NS_EXTRACTED_NONE),
+    SINGLETON_HEADER("if-unmodified-since", NS_EXTRACTED_NONE),
+    SINGLETON_HEADER("origin", NS_EXTRACTED_NONE),
+    SINGLETON_HEADER("transfer-encoding", NS_EXTRACTED_NONE),
+    SINGLETON_HEADER("upgrade", NS_EXTRACTED_NONE),
+    SINGLETON_HEADER("user-agent", NS_EXTRACTED_NONE)
 };
+
+#undef SINGLETON_HEADER
 
 /*
  * ServerMap maintains Host header to server mappings.
@@ -223,14 +229,45 @@ typedef struct WriterSock {
  * Async writer definitions
  */
 
+/* Descriptor entries have process lifetime, like the writer. Each records its
+ * last position in the FIFO stream under the queue mutex. Reusing a closed fd
+ * preserves the entry instead of invalidating a waiting producer's pointer.
+ */
+typedef struct AsyncWriterFd {
+    struct AsyncWriterFd *nextPtr;
+    int                   fd;
+    uint64_t              submitted;  /* Last FIFO position, queue-mutex protected. */
+} AsyncWriterFd;
+
+/* Private to a submitting thread; descriptor entries themselves outlive it. */
+typedef struct AsyncWriterFdCache {
+    size_t          count;
+    size_t          mask;
+    AsyncWriterFd **entries;
+} AsyncWriterFdCache;
+
 typedef struct AsyncWriter {
     Ns_Mutex      lock;        /* Lock around writer queues */
     SpoolerQueue *firstPtr;    /* List of writer threads */
+    size_t        batchsize;   /* Zero disables batching. */
+    Ns_Time       flushinterval;
+    AsyncWriterFd *fds[64];    /* Queue-mutex protected descriptor registry. */
+    AsyncWriterFd *cachedFdPtr;
+    uint64_t       dequeued;   /* FIFO prefix detached under the queue mutex. */
+    bool          drained;     /* Drain acknowledgement, protected by queue lock. */
+    size_t        pauses;      /* Temporary drain owners, protected by queue lock. */
+    Ns_AtomicUint32 drainRequested; /* Consumer control; no producer bookkeeping. */
 
     struct {
         size_t queued;         /* Async write jobs queued but not yet active. */
+        char   separation[128]; /* Isolate the producer and consumer gauges. */
         size_t writing;        /* Async write jobs currently active in the async writer thread. */
     } stats;
+    char          completionSeparation[128]; /* Keep consumer stores off queue state. */
+    uint64_t      completedCount; /* Single consumer's completed FIFO prefix. */
+    Ns_AtomicUint64 completed;    /* Published only after the I/O attempt finishes. */
+    char          completionTailSeparation[128];
+    uint64_t      fdPositions[1024]; /* Queue-mutex protected slots for low fds. */
 } AsyncWriter;
 
 /*
@@ -240,10 +277,7 @@ typedef struct AsyncWriteData {
     struct AsyncWriteData *nextPtr;
     char                  *data;
     int                    fd;
-    Tcl_WideInt            nsent;
-    size_t                 size;
     size_t                 bufsize;
-    const char            *buf;
 } AsyncWriteData;
 
 /*
@@ -253,6 +287,10 @@ typedef struct AsyncWriteData {
  */
 static AsyncWriter *asyncWriterProtected = NULL;
 static Ns_AtomicUint32 asyncWriterReady;
+static Ns_Tls asyncWriterFdTls;
+#if defined(NS_THREAD_LOCAL)
+static NS_THREAD_LOCAL AsyncWriterFdCache *asyncWriterFdCachePtr;
+#endif
 
 
 #define DriverGetPort(drvPtr,n) (unsigned short)PTR2INT((drvPtr)->ports.data[(n)])
@@ -357,6 +395,9 @@ static void  SockClose(Sock *sockPtr, int keep)
     NS_GNUC_NONNULL(1);
 static SockState SockRead(Sock *sockPtr, int spooler, const Ns_Time *timePtr)
     NS_GNUC_NONNULL(1);
+static bool ClientHelloSni(const unsigned char *bytes, size_t length, char *hostname)
+    NS_GNUC_NONNULL(1,3);
+
 static SockState SockParse(Sock *sockPtr)
     NS_GNUC_NONNULL(1);
 static void SockPoll(Sock *sockPtr, short type, PollData *pdata)
@@ -404,9 +445,23 @@ static Ns_ReturnCode AsyncWriteSynchronous(int fd, const char *buffer, size_t nb
     NS_GNUC_NONNULL(2);
 static void AsyncWriterRelease(AsyncWriteData *wdPtr)
     NS_GNUC_NONNULL(1);
-static void AsyncWriterDrainList(AsyncWriteData **listPtr, size_t *counterPtr, SpoolerQueue *queuePtr,
-                                 bool activeList, const char *msg)
-    NS_GNUC_NONNULL(1,2,3,5);
+static AsyncWriterFd *AsyncWriterFdNew(int fd);
+static AsyncWriterFd *AsyncWriterFdGet(AsyncWriter *writerPtr, int fd, AsyncWriterFd *candidate)
+    NS_GNUC_NONNULL(1);
+static AsyncWriterFdCache *AsyncWriterFdCacheGet(void);
+static void AsyncWriterFdCacheFree(void *arg);
+static AsyncWriterFd *AsyncWriterFdCacheFind(AsyncWriterFdCache *cachePtr, int fd)
+    NS_GNUC_NONNULL(1);
+static void AsyncWriterFdCachePut(AsyncWriterFdCache *cachePtr, AsyncWriterFd *fdPtr)
+    NS_GNUC_NONNULL(1,2);
+static void AsyncWriterFdCacheRemember(AsyncWriterFdCache *cachePtr, AsyncWriterFd *fdPtr,
+                                      AsyncWriterFd *candidate)
+    NS_GNUC_NONNULL(1);
+static void AsyncWriterBatchFlush(AsyncWriter *writerPtr, int fd,
+                                  const char *buffer, size_t *lengthPtr, size_t *jobsPtr)
+    NS_GNUC_NONNULL(1,3,4,5);
+static void AsyncWriterBatchThread(SpoolerQueue *queuePtr, AsyncWriter *writerPtr)
+    NS_GNUC_NONNULL(1,2);
 static AsyncWriter *AsyncWriterGet(void);
 static bool AsyncWriterInit(void);
 
@@ -1344,6 +1399,15 @@ void NsDriverMapVirtualServers(void)
                      * without the port.
                      */
                     if (providedPort == drvPtr->defport) {
+                        /*
+                         * The parser removes the closing bracket from a
+                         * literal and points hostName inside the brackets.
+                         * Restore it while keeping the port delimiter NUL.
+                         */
+                        if (writableHost[0] == '[') {
+                            writableHost[portStart - writableHost - 2] = ']';
+                            hostName = writableHost;
+                        }
                         (void)ServerMapEntryAdd(dsPtr, hostName, servPtr, drvPtr, ctx,
                                                 (bool)STREQ(defserver, server));
                     }
@@ -1778,7 +1842,6 @@ DriverInit(const char *server, const char *moduleName, const char *threadName,
 }
 
 
-
 /*
  *----------------------------------------------------------------------
  *
@@ -1826,7 +1889,6 @@ NsStartDrivers(void)
     }
 }
 
-
 /*
  *----------------------------------------------------------------------
  *
@@ -1951,7 +2013,6 @@ DriverIsRegisterdForServer(const Driver *drvPtr, NsServer *servPtr)
     return NS_FALSE;
 }
 
-
 /*
  *----------------------------------------------------------------------
  *
@@ -2069,7 +2130,6 @@ DriverInfoObjCmd(ClientData UNUSED(clientData), Tcl_Interp *interp, TCL_SIZE_T o
 }
 
 
-
 /*
  *----------------------------------------------------------------------
  *
@@ -2301,7 +2361,6 @@ DriverQueuesObjCmd(ClientData UNUSED(clientData), Tcl_Interp *interp, TCL_SIZE_T
 }
 #endif /* NS_DRIVER_QUEUES */
 
-
 /*
  *----------------------------------------------------------------------
  *
@@ -2348,7 +2407,6 @@ DriverThreadsObjCmd(ClientData UNUSED(clientData), Tcl_Interp *interp, TCL_SIZE_
     return result;
 }
 
-
 /*
  *----------------------------------------------------------------------
  *
@@ -2437,7 +2495,6 @@ NsTclDriverObjCmd(ClientData clientData, Tcl_Interp *interp, TCL_SIZE_T objc, Tc
     return Ns_SubcmdObjv(subcmds, clientData, interp, objc, objv);
 }
 
-
 /*
  *----------------------------------------------------------------------
  *
@@ -2563,7 +2620,6 @@ NsWaitDriversShutdown(const Ns_Time *toPtr)
     }
 }
 
-
 /*
  *----------------------------------------------------------------------
  *
@@ -2638,7 +2694,6 @@ NsGetRequest(Sock *sockPtr, const Ns_Time *nowPtr)
 }
 
 
-
 /*
  *----------------------------------------------------------------------
  *
@@ -2800,7 +2855,7 @@ NsDriverBindAddresses(Driver *drvPtr)
                     continue;
                 }
 
-                Ns_Log(Notice, "DriverThread: %p (%s/%s) try to bind '%s' port %hu [%zu]",
+                Ns_Log(Debug, "DriverThread: %p (%s/%s) try to bind '%s' port %hu [%zu]",
                        (void*)drvPtr, drvPtr->moduleName, drvPtr->threadName,
                        addr, port, pNum);
 
@@ -2813,6 +2868,16 @@ NsDriverBindAddresses(Driver *drvPtr)
                     }
                     drvPtr->listenfd[nAddrs++] = s;
                     nOk++;
+                    if (*addr == '/') {
+                        Ns_Log(Notice, "%s listening on unix:%s", drvPtr->threadName, addr);
+                    } else {
+                        const char *transport = (drvPtr->opts & NS_DRIVER_UDP) != 0u ? "UDP" : "TCP";
+                        bool ipv6 = strchr(addr, ':') != NULL;
+
+                        Ns_Log(Notice, "%s listening on %s%s%s:%hu (%s)",
+                               drvPtr->threadName, ipv6 ? "[" : "", addr,
+                               ipv6 ? "]" : "", port, transport);
+                    }
                 } else if (ns_sockerrno == EALREADY) {
                     /*
                      * Soft-skip (e.g. 0.0.0.0 is covered by a dual-stack [::]
@@ -4314,6 +4379,9 @@ RequestFree(Sock *sockPtr, const char *caller)
     reqPtr->coff           = 0u;
     reqPtr->avail          = 0u;
     reqPtr->savedChar      = '\0';
+    reqPtr->parseError     = NULL;
+    reqPtr->overlongLineLength = 0u;
+    reqPtr->preHttp10      = NS_FALSE;
 
     /*
      * In the normal request path, headers are usually cleared earlier.
@@ -5321,7 +5389,7 @@ SockError(Sock *sockPtr, SockState reason, int err)
 /*
  *----------------------------------------------------------------------
  *
- * NsAddNslogEntry --
+ * AddNslogEntry --
  *
  *      Add an entry to the access log, when the request is not handled by the
  *      trace of a connection thread.
@@ -5331,18 +5399,16 @@ SockError(Sock *sockPtr, SockState reason, int err)
  *       - 100 CONTINUE,
  *       - cases where the TRACE is not called in the connection thread.
  *
- *       Currently, the function is just used for the first two cases.
- *
  * Results:
- *      None.
+ *      A diagnostic if request data needed for logging is missing.
  *
  * Side effects:
  *      Potentially adding an entry to the access.log file.
  *
  *----------------------------------------------------------------------
  */
-void
-NsAddNslogEntry(Sock *sockPtr, int statusCode, Ns_Conn *connPtr, const char *UNUSED(headers))
+static const char *
+AddNslogEntry(Sock *sockPtr, int statusCode, Ns_Conn *connPtr)
 {
     bool isConnConstructed;
     Conn conn;
@@ -5384,14 +5450,19 @@ NsAddNslogEntry(Sock *sockPtr, int statusCode, Ns_Conn *connPtr, const char *UNU
              * since for global drivers, drvPtr->servPtr == NULL.
              */
             servPtr = sockPtr->servPtr;
-            if (servPtr == NULL) {
+            if (servPtr == NULL && sockPtr->drvPtr->defMapPtr != NULL) {
                 servPtr = sockPtr->drvPtr->defMapPtr->servPtr;
             }
             if (sockPtr->poolPtr != NULL) {
                 conn.poolPtr = sockPtr->poolPtr;
-            } else {
-                assert(servPtr != NULL);
+            } else if (servPtr != NULL) {
                 conn.poolPtr = servPtr->pools.defaultPtr;
+            } else {
+                /*
+                 * No server owns this request. There is no access log to
+                 * write to, but the driver can still send the response.
+                 */
+                return NULL;
             }
 
             Ns_ConnSetPeer((Ns_Conn*)&conn,
@@ -5426,12 +5497,9 @@ NsAddNslogEntry(Sock *sockPtr, int statusCode, Ns_Conn *connPtr, const char *UNU
              * where the initialization of the connection was not
              * finished. In this case connPtr is still NULL;
              */
-            Ns_Log(Warning, "--- non-trace access log entry: status code %d"
-                   " cannot add log entry; request provided %d headers provided %d",
-                   statusCode, sockPtr->reqPtr != NULL,
-                   sockPtr->reqPtr != NULL && sockPtr->reqPtr->headers != NULL);
-            isConnConstructed = NS_FALSE;
-            assert(connPtr == NULL);
+            return sockPtr->reqPtr == NULL
+                ? "cannot add access-log entry: request missing"
+                : "cannot add access-log entry: request headers missing";
         }
     } else {
         /*
@@ -5470,6 +5538,17 @@ NsAddNslogEntry(Sock *sockPtr, int statusCode, Ns_Conn *connPtr, const char *UNU
         } else {
             NsRunSelectedTraces(connPtr, "nslog:conntrace");
         }
+    }
+    return NULL;
+}
+
+void
+NsAddNslogEntry(Sock *sockPtr, int statusCode, Ns_Conn *connPtr, const char *UNUSED(headers))
+{
+    const char *diagnostic = AddNslogEntry(sockPtr, statusCode, connPtr);
+
+    if (diagnostic != NULL) {
+        Ns_Log(Warning, "non-trace access log entry for status %d: %s", statusCode, diagnostic);
     }
 }
 
@@ -5596,6 +5675,44 @@ h1_headersEncodeProc(Ns_Sock *sock,
 /*
  *----------------------------------------------------------------------
  *
+ * NsDriverAppendRequestLimitDiagnostic --
+ *
+ *      Append diagnostics for the request limits exceeded by this request.
+ *      The flags may already have been transferred to the connection.
+ *
+ * Results:
+ *      None.
+ *
+ * Side effects:
+ *      Appends to the supplied Tcl_DString.
+ *
+ *----------------------------------------------------------------------
+ */
+void
+NsDriverAppendRequestLimitDiagnostic(Tcl_DString *dsPtr, const Sock *sockPtr,
+                                     unsigned int flags)
+{
+    const Request *reqPtr = sockPtr->reqPtr;
+
+    NS_NONNULL_ASSERT(dsPtr != NULL);
+    NS_NONNULL_ASSERT(sockPtr != NULL);
+    assert(reqPtr != NULL);
+
+    if ((flags & NS_CONN_ENTITYTOOLARGE) != 0u) {
+        Ns_DStringPrintf(dsPtr, "request too large, length=%" PRIuz ", maxinput=%" TCL_LL_MODIFIER "d",
+                         reqPtr->contentLength, sockPtr->drvPtr->maxinput);
+    }
+    if (reqPtr->overlongLineLength != 0u) {
+        Ns_DStringPrintf(dsPtr, "%srequest%s line is too long (%" PRIuz " bytes)",
+                         dsPtr->length != 0 ? "; " : "",
+                         (flags & NS_CONN_LINETOOLONG) != 0u ? " header" : "",
+                         reqPtr->overlongLineLength);
+    }
+}
+
+/*
+ *----------------------------------------------------------------------
+ *
  * SockSendResponse --
  *
  *      Send an HTTP response directly to the client using the
@@ -5616,6 +5733,9 @@ SockSendResponse(Sock *sockPtr, SockState reason, int statusCode,
 {
     Tcl_DString  ds;
     Ns_Set      *responseHeaders;
+    const char  *accessDiagnostic;
+    bool         encoded;
+    ssize_t      sent = 0, tosend = 0;
 
     NS_NONNULL_ASSERT(sockPtr != NULL);
     NS_NONNULL_ASSERT(errMsg != NULL);
@@ -5632,17 +5752,13 @@ SockSendResponse(Sock *sockPtr, SockState reason, int statusCode,
            "msg <%s>",
            statusCode, errMsg);
 
-    /*
-     * The headers argument of NsAddNslogEntry() is currently unused.
-     */
-    NsAddNslogEntry(sockPtr, statusCode, NULL, NULL);
+    accessDiagnostic = AddNslogEntry(sockPtr, statusCode, NULL);
 
     Tcl_DStringInit(&ds);
-
-    if (NsDriverEncodeResponseHeaders(sockPtr, 1.0, statusCode,
-                                      responseHeaders, &ds, NULL)) {
+    encoded = NsDriverEncodeResponseHeaders(sockPtr, 1.0, statusCode,
+                                            responseHeaders, &ds, NULL);
+    if (encoded) {
         struct iovec iov;
-        ssize_t      sent, tosend;
 
         /*
          * For HTTP/1, ds contains the serialized headers. For HTTP/3,
@@ -5653,20 +5769,23 @@ SockSendResponse(Sock *sockPtr, SockState reason, int statusCode,
         tosend = (ssize_t)iov.iov_len;
 
         sent = NsDriverSend(sockPtr, &iov, 1, 0u);
-        if (sent < tosend) {
-            Ns_Log(Warning,
-                   "Driver: partial write while sending response; "
-                   "%" PRIdz " < %" PRIdz,
-                   sent, tosend);
-        }
-    } else {
-        Ns_Log(Warning,
-               "Driver: could not encode response headers for status %d",
-               statusCode);
     }
-
-    Tcl_DStringFree(&ds);
     Ns_SetFree(responseHeaders);
+
+    /*
+     * Keep secondary failures on the rejection entry where possible.
+     * Reuse the response buffer now that the send attempt is complete.
+     */
+    Tcl_DStringSetLength(&ds, 0);
+    if (!encoded) {
+        Tcl_DStringAppend(&ds, "; could not encode response headers", TCL_INDEX_NONE);
+    } else if (sent < tosend) {
+        Ns_DStringPrintf(&ds, "; partial write while sending response (%" PRIdz " < %" PRIdz ")",
+                         sent, tosend);
+    }
+    if (accessDiagnostic != NULL) {
+        Ns_DStringVarAppend(&ds, "; ", accessDiagnostic, NS_SENTINEL);
+    }
 
     /*
      * In case we have a request structure, complain in the system log about
@@ -5677,45 +5796,70 @@ SockSendResponse(Sock *sockPtr, SockState reason, int statusCode,
         const char  *requestLine = (reqPtr->request.line != NULL)
             ? reqPtr->request.line
             : NS_EMPTY_STRING;
+        const char  *legacy = reqPtr->preHttp10 ? " [pre-HTTP/1.0]" : "";
 
         /*
          * Check, if bad request looks like a TLS handshake. If yes, there is
          * no need to print out the received buffer.
          */
-        if (unlikely(statusCode == 400)) {
+        if (unlikely(statusCode == 400
+                     || (statusCode < 500
+                         && (reqPtr->overlongLineLength != 0u
+                             || (sockPtr->flags & NS_CONN_ENTITYTOOLARGE) != 0u)))) {
             char peer[NS_IPADDR_SIZE];
             const char *bufferString = reqPtr->buffer.string;
 
             (void)ns_inet_ntop((struct sockaddr *)&(sockPtr->sa), peer, NS_IPADDR_SIZE);
 
-            if (bufferString[0] == (char)0x16 && bufferString[1] >= 3 && bufferString[2] == 1) {
+            if (statusCode == 400
+                && reqPtr->buffer.length >= 3
+                && bufferString[0] == (char)0x16 && bufferString[1] >= 3
+                && bufferString[2] == 1) {
+                char hostname[254];
+                bool haveSni = ClientHelloSni((const unsigned char *)bufferString,
+                                              (size_t)reqPtr->buffer.length, hostname);
+
                 Ns_Log(Warning, "invalid request %d (%s) from peer %s: received TLS handshake "
-                       "on a non-TLS connection",
-                       statusCode, errMsg, peer);
+                       "on a non-TLS connection%s%s%s",
+                       statusCode, errMsg, peer,
+                       haveSni ? "; SNI hostname " : "",
+                       haveSni ? hostname : "", ds.string);
 
             } else {
-                Tcl_DString dsReqLine, dsBuffer;
+                Tcl_DString dsReqLine, dsBuffer, limits;
+                const size_t excerptLimit = 256u;
+                const size_t requestLength = strlen(requestLine);
+                const size_t bufferLength = (size_t)reqPtr->buffer.length;
 
                 /*
                  * These are errors, which might need some investigation based
                  * on details of the received buffer. Keep the diagnostics in
                  * one entry so each rejection is one logged issue.
                  */
+                Tcl_DStringInit(&limits);
+                NsDriverAppendRequestLimitDiagnostic(&limits, sockPtr, sockPtr->flags);
                 Tcl_DStringInit(&dsReqLine);
                 Tcl_DStringInit(&dsBuffer);
-                Ns_Log(Warning, "invalid request: %d (%s) from peer %s request '%s'"
+                Ns_Log(Warning, "invalid request: %d (%s) from peer %s%s%s%s%s request '%s%s'%s"
                        " offsets: read %" PRIuz
                        " write %" PRIuz " content %" PRIuz " avail %" PRIuz
-                       "; REQ BUFFER: %s",
+                       "; REQ BUFFER: %s%s%s",
                        statusCode, errMsg,
                        peer,
-                       Ns_DStringAppendPrintable(&dsReqLine, NS_FALSE, NS_FALSE, requestLine, strlen(requestLine)),
+                       reqPtr->parseError != NULL ? ": " : "",
+                       reqPtr->parseError != NULL ? reqPtr->parseError : "",
+                       limits.length != 0 ? ": " : "", limits.string,
+                       Ns_DStringAppendPrintable(&dsReqLine, NS_FALSE, NS_FALSE, requestLine,
+                                                 MIN(requestLength, excerptLimit)),
+                       requestLength > excerptLimit ? "..." : "", legacy,
                        reqPtr->roff,
                        reqPtr->woff,
                        reqPtr->coff,
                        reqPtr->avail,
                        Ns_DStringAppendPrintable(&dsBuffer, NS_FALSE, NS_FALSE,
-                                                 reqPtr->buffer.string, (size_t)reqPtr->buffer.length));
+                                                 bufferString, MIN(bufferLength, excerptLimit)),
+                       bufferLength > excerptLimit ? "..." : "", ds.string);
+                Tcl_DStringFree(&limits);
                 Tcl_DStringFree(&dsReqLine);
                 Tcl_DStringFree(&dsBuffer);
             }
@@ -5736,29 +5880,36 @@ SockSendResponse(Sock *sockPtr, SockState reason, int statusCode,
             if (reason == SOCK_QUEUEFULL) {
                 if (poolName != NULL && *poolName != '\0') {
                     Ns_Log(Warning,
-                           "request returns %d (%s) in connection pool '%s': queue full; see access log for request",
-                           statusCode, errMsg, poolName);
+                           "request returns %d (%s) in connection pool '%s': queue full; see access log for request%s%s",
+                           statusCode, errMsg, poolName, legacy, ds.string);
                 } else {
                     Ns_Log(Warning,
-                           "request returns %d (%s): queue full; see access log for request",
-                           statusCode, errMsg);
+                           "request returns %d (%s): queue full; see access log for request%s%s",
+                           statusCode, errMsg, legacy, ds.string);
                 }
             } else {
                 if (poolName != NULL && *poolName != '\0') {
                     Ns_Log(Warning,
-                           "request returns %d (%s) in connection pool '%s': %s",
-                           statusCode, errMsg, poolName, requestLine);
+                           "request returns %d (%s) in connection pool '%s': %s%s",
+                           statusCode, errMsg, poolName, requestLine, ds.string);
                 } else {
                     Ns_Log(Warning,
-                           "request returns %d (%s): %s",
-                           statusCode, errMsg, requestLine);
+                           "request returns %d (%s): %s%s",
+                           statusCode, errMsg, requestLine, ds.string);
                 }
             }
+        } else if (ds.length != 0) {
+            char peer[NS_IPADDR_SIZE];
+
+            (void)ns_inet_ntop((struct sockaddr *)&sockPtr->sa, peer, sizeof(peer));
+            Ns_Log(Warning, "request returns %d (%s) from peer %s%s",
+                   statusCode, errMsg, peer, ds.string);
         }
     } else {
-        Ns_Log(Warning, "invalid request: %d (%s) - no request information available",
-               statusCode, errMsg);
+        Ns_Log(Warning, "invalid request: %d (%s) - no request information available%s",
+               statusCode, errMsg, ds.string);
     }
+    Tcl_DStringFree(&ds);
 }
 
 /*
@@ -5931,21 +6082,21 @@ ChunkedDecode(Request *reqPtr, bool update)
         Ns_Log(DriverDebug, "ChunkedDecode: chunkLength %ld, <%s>", chunkLength, chunkStart);
 
         if (errno == ERANGE) {
-            Ns_Log(Warning, "ChunkedDecode: chunk length overflow");
+            reqPtr->parseError = "ChunkedDecode: chunk length overflow";
             *p = '\r';
             result = SOCK_BADREQUEST;
             break;
         }
 
         if (chunkLength < 0) {
-            Ns_Log(Warning, "ChunkedDecode: negative chunk length");
+            reqPtr->parseError = "ChunkedDecode: negative chunk length";
             *p = '\r';
             result = SOCK_BADREQUEST;
             break;
         }
 
         if (chunkStart == numberEnd) {
-            Ns_Log(Warning, "ChunkedDecode: invalid chunk length");
+            reqPtr->parseError = "ChunkedDecode: invalid chunk length";
             *p = '\r';
             result = SOCK_BADREQUEST;
             break;
@@ -5959,7 +6110,7 @@ ChunkedDecode(Request *reqPtr, bool update)
             numberEnd++;
         }
         if (*numberEnd != '\0' && *numberEnd != ';') {
-            Ns_Log(Warning, "ChunkedDecode: invalid chunk length suffix");
+            reqPtr->parseError = "ChunkedDecode: invalid chunk length suffix";
             *p = '\r';
             result = SOCK_BADREQUEST;
             break;
@@ -6048,7 +6199,7 @@ ChunkedDecode(Request *reqPtr, bool update)
         }
 
         if (dataEnd[0] != '\r' || dataEnd[1] != '\n') {
-            Ns_Log(Warning, "ChunkedDecode: missing CRLF after chunk data");
+            reqPtr->parseError = "ChunkedDecode: missing CRLF after chunk data";
             result = SOCK_BADREQUEST;
             break;
         }
@@ -6871,10 +7022,7 @@ EndOfHeader(Sock *sockPtr, size_t *contentOffsetPtr)
      * out. Reject and close.
      */
     if (contentLengthString != NULL && transferEncodingString != NULL) {
-        Ns_Log(Warning,
-               "invalid request framing: both Content-Length and "
-               "Transfer-Encoding are present in request \"%s\"",
-               reqPtr->request.line != NULL ? reqPtr->request.line : NS_EMPTY_STRING);
+        reqPtr->parseError = "invalid request framing: both Content-Length and Transfer-Encoding are present";
         sockPtr->keep = NS_FALSE;
         return SOCK_BADREQUEST;
     }
@@ -6884,10 +7032,7 @@ EndOfHeader(Sock *sockPtr, size_t *contentOffsetPtr)
 
         if (ParseRequestTransferEncoding(transferEncodingString, &chunked) != NS_OK
             || !chunked) {
-            Ns_Log(Warning,
-                   "invalid or unsupported Transfer-Encoding \"%s\" in request \"%s\"",
-                   transferEncodingString,
-                   reqPtr->request.line != NULL ? reqPtr->request.line : NS_EMPTY_STRING);
+            reqPtr->parseError = "invalid or unsupported Transfer-Encoding";
             sockPtr->keep = NS_FALSE;
             return SOCK_BADREQUEST;
         }
@@ -6907,10 +7052,7 @@ EndOfHeader(Sock *sockPtr, size_t *contentOffsetPtr)
             if (ParseStrictContentLength(s, &expected) == NS_OK && expected > 0u) {
                 reqPtr->expectedLength = expected;
             } else {
-                Ns_Log(Warning,
-                       "invalid x-expected-entity-length \"%s\" in request \"%s\"",
-                       s,
-                       reqPtr->request.line != NULL ? reqPtr->request.line : NS_EMPTY_STRING);
+                reqPtr->parseError = "invalid x-expected-entity-length";
                 sockPtr->keep = NS_FALSE;
                 return SOCK_BADREQUEST;
             }
@@ -6920,10 +7062,7 @@ EndOfHeader(Sock *sockPtr, size_t *contentOffsetPtr)
         size_t length;
 
         if (ParseStrictContentLength(contentLengthString, &length) != NS_OK) {
-            Ns_Log(Warning,
-                   "invalid Content-Length \"%s\" in request \"%s\"",
-                   contentLengthString,
-                   reqPtr->request.line != NULL ? reqPtr->request.line : NS_EMPTY_STRING);
+            reqPtr->parseError = "invalid Content-Length";
             sockPtr->keep = NS_FALSE;
             return SOCK_BADREQUEST;
         }
@@ -6937,10 +7076,6 @@ EndOfHeader(Sock *sockPtr, size_t *contentOffsetPtr)
          * let later request handling generate the application-visible error.
          */
         if (reqPtr->length > (size_t)sockPtr->drvPtr->maxinput) {
-            Ns_Log(Warning, "SockParse: request too large, length=%"
-                   PRIdz ", maxinput=%" TCL_LL_MODIFIER "d",
-                   reqPtr->length, sockPtr->drvPtr->maxinput);
-
             sockPtr->keep = NS_FALSE;
             sockPtr->flags |= NS_CONN_ENTITYTOOLARGE;
         }
@@ -6975,6 +7110,121 @@ EndOfHeader(Sock *sockPtr, size_t *contentOffsetPtr)
     DeterminePeerAddrFromHeaders(sockPtr);
 
     return SOCK_READY;
+}
+
+/*
+ *----------------------------------------------------------------------
+ *
+ * ClientHelloSni --
+ *
+ *      Extract a bounded, printable DNS hostname from a complete TLS
+ *      ClientHello in the first record. Unsupported or malformed input
+ *      simply has no SNI diagnostic; it is still rejected by the driver.
+ *
+ * Results:
+ *      True when hostname contains a NUL-terminated SNI name (max 253 bytes).
+ *
+ * Side effects:
+ *      Writes hostname on success.
+ *
+ *----------------------------------------------------------------------
+ */
+static bool
+ClientHelloSni(const unsigned char *bytes, size_t length, char *hostname)
+{
+    size_t end, offset, n, extensionsEnd;
+
+#define SNI_U16(p) (((size_t)(p)[0] << 8) | (size_t)(p)[1])
+
+    if (length < 9u || bytes[0] != 22u || bytes[1] != 3u
+        || bytes[5] != 1u) {
+        return NS_FALSE;
+    }
+    end = 5u + SNI_U16(bytes + 3);
+    if (end > length || end < 9u) {
+        return NS_FALSE;
+    }
+    n = ((size_t)bytes[6] << 16) | ((size_t)bytes[7] << 8) | bytes[8];
+    if (n > end - 9u || n < 35u) {
+        return NS_FALSE;
+    }
+    end = 9u + n;
+    offset = 43u; /* Handshake header, legacy version and random. */
+    n = bytes[offset++];
+    if (n > end - offset) {
+        return NS_FALSE;
+    }
+    offset += n;
+    if (end - offset < 2u) {
+        return NS_FALSE;
+    }
+    n = SNI_U16(bytes + offset);
+    offset += 2u;
+    if (n < 2u || n % 2u != 0u || n > end - offset) {
+        return NS_FALSE;
+    }
+    offset += n;
+    if (offset == end) {
+        return NS_FALSE;
+    }
+    n = bytes[offset++];
+    if (n == 0u || n > end - offset) {
+        return NS_FALSE;
+    }
+    offset += n;
+    if (end - offset < 2u) {
+        return NS_FALSE;
+    }
+    n = SNI_U16(bytes + offset);
+    offset += 2u;
+    if (n != end - offset) {
+        return NS_FALSE;
+    }
+    extensionsEnd = end;
+    while (extensionsEnd - offset >= 4u) {
+        size_t type = SNI_U16(bytes + offset), extensionEnd;
+
+        n = SNI_U16(bytes + offset + 2u); offset += 4u;
+        if (n > extensionsEnd - offset) {
+            return NS_FALSE;
+        }
+        extensionEnd = offset + n;
+        if (type == 0u) {
+            if (n < 5u || SNI_U16(bytes + offset) != n - 2u) {
+                return NS_FALSE;
+            }
+            offset += 2u;
+            while (extensionEnd - offset >= 3u) {
+                unsigned int nameType = bytes[offset];
+                n = SNI_U16(bytes + offset + 1u); offset += 3u;
+                if (n > extensionEnd - offset) {
+                    return NS_FALSE;
+                }
+                if (nameType == 0u) {
+                    size_t i;
+                    if (n == 0u || n > 253u) {
+                        return NS_FALSE;
+                    }
+                    for (i = 0u; i < n; i++) {
+                        unsigned char c = bytes[offset + i];
+
+                        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                              || (c >= '0' && c <= '9') || c == '-' || c == '.')) {
+                            return NS_FALSE;
+                        }
+                    }
+                    memcpy(hostname, bytes + offset, n);
+                    hostname[n] = '\0';
+                    return NS_TRUE;
+                }
+                offset += n;
+            }
+            return NS_FALSE;
+        }
+        offset = extensionEnd;
+    }
+    return NS_FALSE;
+#undef SNI_U16
 }
 
 /*----------------------------------------------------------------------
@@ -7016,6 +7266,28 @@ SockParse(Sock *sockPtr)
     bufPtr = &reqPtr->buffer;
 
     /*
+     * Keep a possible ClientHello intact across socket reads. Bound the
+     * diagnostic read to one TLS plaintext record; existing receive timeout
+     * and buffer limits still apply. Never parse TLS bytes as HTTP lines.
+     */
+    if (reqPtr->roff == 0u && bufPtr->length > 0
+        && (unsigned char)bufPtr->string[0] == 22u) {
+        const unsigned char *b = (const unsigned char *)bufPtr->string;
+        size_t length = (size_t)bufPtr->length;
+
+        if (length < 3u) return SOCK_MORE;
+        if (b[1] == 3u && b[2] == 1u) {
+            size_t recordLength;
+            if (length < 5u) return SOCK_MORE;
+            recordLength = ((size_t)b[3] << 8) | b[4];
+            if (recordLength <= 16384u && length < 5u + recordLength) {
+                return SOCK_MORE;
+            }
+            return SOCK_BADREQUEST;
+        }
+    }
+
+    /*
      * Scan lines (header) until start of content (body-part)
      */
 
@@ -7027,6 +7299,25 @@ SockParse(Sock *sockPtr)
          * Find the next header line.
          */
         s = bufPtr->string + reqPtr->roff;
+
+        /*
+         * HTTP/2 prior-knowledge clients send this preface before frames.
+         * Recognize the complete signature before the HTTP/1 parser treats
+         * PRI's asterisk target as a malformed request. Keep matching partial
+         * prefixes intact across reads; no additional buffer is needed.
+         */
+        if (reqPtr->request.line == NULL && reqPtr->avail > 0u && s[0] == 'P') {
+            static const char preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+            const size_t prefaceLength = sizeof(preface) - 1u;
+
+            if (memcmp(s, preface, MIN(reqPtr->avail, prefaceLength)) == 0) {
+                if (reqPtr->avail < prefaceLength) {
+                    return SOCK_MORE;
+                }
+                reqPtr->parseError = "received HTTP/2 connection preface on an HTTP/1 connection";
+                return SOCK_BADREQUEST;
+            }
+        }
         e = memchr(s, INTCHAR('\n'), reqPtr->avail);
 
         if (unlikely(e == NULL)) {
@@ -7052,15 +7343,9 @@ SockParse(Sock *sockPtr)
 
         if (unlikely((e - s) > drvPtr->maxline)) {
             sockPtr->keep = NS_FALSE;
-            if (reqPtr->request.line == NULL) {
-                Ns_Log(DriverDebug, "SockParse: maxline reached of %d bytes",
-                       drvPtr->maxline);
-                sockPtr->flags = NS_CONN_REQUESTURITOOLONG;
-                Ns_Log(Warning, "request line is too long (%d bytes)", (int)(e - s));
-            } else {
-                sockPtr->flags = NS_CONN_LINETOOLONG;
-                Ns_Log(Warning, "request header line is too long (%d bytes)", (int)(e - s));
-            }
+            sockPtr->flags = reqPtr->request.line == NULL
+                ? NS_CONN_REQUESTURITOOLONG : NS_CONN_LINETOOLONG;
+            reqPtr->overlongLineLength = (size_t)(e - s);
         }
 
         /*
@@ -7187,7 +7472,8 @@ SockParse(Sock *sockPtr)
                  */
                 Ns_Log(DriverDebug, "SockParse (%d): parse request line <%s>", sockPtr->sock, s);
 
-                if (Ns_ParseRequest(&reqPtr->request, s, (size_t)(e-s)) == NS_ERROR) {
+                if (NsParseRequest(&reqPtr->request, s, (size_t)(e-s), &reqPtr->parseError) == NS_ERROR) {
+                    *e = save;
                     /*
                      * Invalid request.
                      */
@@ -7203,7 +7489,7 @@ SockParse(Sock *sockPtr)
                      * Pre-HTTP/1.0 request.
                      */
                     reqPtr->coff = reqPtr->roff;
-                    Ns_Log(Notice, "pre-HTTP/1.0 request <%s>", reqPtr->request.line);
+                    reqPtr->preHttp10 = NS_TRUE;
                 }
 
             } else if (Ns_ParseHeader(reqPtr->headers, s, NULL, NULL) != NS_OK) {
@@ -7426,8 +7712,7 @@ SockParse(Sock *sockPtr)
  *      When requestPtr is non-NULL and refers to a plain request,
  *      requestPtr->host and requestPtr->port are updated.
  *
- *      Warning messages are logged on parse errors or when replacing
- *      an already set request host.
+ *      A warning is logged when replacing an already set request host.
  *
  *----------------------------------------------------------------------
  */
@@ -7446,7 +7731,6 @@ NormalizeHostEntry(Tcl_DString *hostDs, Driver *drvPtr, Ns_Request *requestPtr)
     if (!Ns_HttpParseHost2(hostDs->string, NS_FALSE,
                            &hostStartConst,
                            &portStartConst, &end)) {
-        Ns_Log(Warning, "Cannot parse provided host header field <%s>", hostDs->string);
         success = NS_FALSE;
     } else {
         bool   ipLiteral, stripDot = NS_FALSE;
@@ -7928,8 +8212,7 @@ CheckSingletonHeaderFields(Sock *sockPtr)
 
             if (cmp == 0) {
                 if (++counts[i] > 1) {
-                    Ns_Log(Warning, "request header field \"%s\" is provided more than once. Request: \"%s\"\n",
-                           singletonName, sockPtr->reqPtr->request.line);
+                    sockPtr->reqPtr->parseError = singletonRequestHeaderFields[i].duplicateError;
                     return NS_ERROR;
 
                 }
@@ -8006,8 +8289,7 @@ SockSetServer(Sock *sockPtr)
         /*
          * HTTP/1.1 requires host header
          */
-        Ns_Log(Warning, "request header field \"Host\" is missing in HTTP/1.1 request: \"%s\"\n",
-               reqPtr->request.line);
+        reqPtr->parseError = "request header field \"Host\" is missing in HTTP/1.1 request";
         goto bad_request;
     }
 
@@ -8053,8 +8335,7 @@ SockSetServer(Sock *sockPtr)
          * There is no configured mapping.
          */
         if (sockPtr->servPtr == NULL) {
-            Ns_Log(Warning, "cannot determine server for request: \"%s\" (host \"%s\")\n",
-                   reqPtr->request.line, host);
+            reqPtr->parseError = "cannot determine server for request";
             goto bad_request;
         }
         /*
@@ -8125,8 +8406,7 @@ SockSetServer(Sock *sockPtr)
         ) {
         if (!Ns_Valid_UTF8((const unsigned char *)reqPtr->request.url,
                            strlen(reqPtr->request.url), NULL)) {
-            Ns_Log(Warning, "Invalid UTF-8 encoding in url '%s'",
-                   reqPtr->request.url);
+            reqPtr->parseError = "Invalid UTF-8 encoding in url";
             goto bad_request;
         }
     }
@@ -10599,69 +10879,56 @@ WriterCheckInputParams(Tcl_Interp *interp, const char *filenameString,
                        size_t size, off_t offset,
                        int *fdPtr, size_t *nrbytesPtr)
 {
-    int         result = TCL_OK, rc;
+    int         result = TCL_OK, fd;
     struct stat st;
+    size_t      nrbytes = 0u;
 
-    Ns_Log(DriverDebug, "WriterCheckInputParams %s offset %" PROTd " size %" PRIdz,
-           filenameString, offset, size);
+    Ns_Log(DriverDebug, "WriterCheckInputParams %s offset %" PRId64 " size %" PRIuz,
+           filenameString, (int64_t)offset, size);
 
     /*
-     * Use stat() call to obtain information about the actual file to check
-     * later the plausibility of the parameters.
+     * Check the size of the opened file, which may differ from the file
+     * previously at this pathname.
      */
-    rc = stat(filenameString, &st);
-    if (unlikely(rc != 0)) {
-        Ns_TclPrintfResult(interp, "file does not exist '%s'", filenameString);
+    fd = ns_open(filenameString, O_RDONLY | O_CLOEXEC, 0);
+    if (unlikely(fd == NS_INVALID_FD)) {
+        if (errno == ENOENT || errno == ENOTDIR) {
+            Ns_TclPrintfResult(interp, "file does not exist '%s'", filenameString);
+        } else {
+            Ns_TclPrintfResult(interp, "could not open file '%s'", filenameString);
+        }
+        return TCL_ERROR;
+    }
+
+    if (unlikely(fstat(fd, &st) != 0)) {
+        Ns_TclPrintfResult(interp, "could not fstat '%s': %s",
+                           filenameString, Tcl_PosixError(interp));
+        result = TCL_ERROR;
+
+    } else if (unlikely(offset > st.st_size) || offset < 0) {
+        Ns_TclPrintfResult(interp, "offset must be a positive value less or equal filesize");
+        result = TCL_ERROR;
+
+    } else if (size > 0 && unlikely((uintmax_t)size > (uintmax_t)(st.st_size - offset))) {
+        Ns_TclPrintfResult(interp, "offset + size must be less or equal filesize");
         result = TCL_ERROR;
 
     } else {
-        size_t nrbytes = 0u;
-        int    fd;
+        nrbytes = size > 0 ? size : (size_t)(st.st_size - offset);
+    }
 
-        /*
-         * Try to open the file and check offset and size parameters.
-         */
-        fd = ns_open(filenameString, O_RDONLY | O_CLOEXEC, 0);
-
-        if (unlikely(fd == NS_INVALID_FD)) {
-            Ns_TclPrintfResult(interp, "could not open file '%s'", filenameString);
+    if (offset > 0 && result == TCL_OK) {
+        if (ns_lseek(fd, offset, SEEK_SET) == -1) {
+            Ns_TclPrintfResult(interp, "cannot seek to position %ld", (long)offset);
             result = TCL_ERROR;
-
-        } else if (unlikely(offset > st.st_size) || offset < 0) {
-            Ns_TclPrintfResult(interp, "offset must be a positive value less or equal filesize");
-            result = TCL_ERROR;
-
-        } else if (size > 0) {
-            if (unlikely((off_t)size + offset > st.st_size)) {
-                Ns_TclPrintfResult(interp, "offset + size must be less or equal filesize");
-                result = TCL_ERROR;
-            } else {
-                nrbytes = (size_t)size;
-            }
-        } else {
-            nrbytes = (size_t)st.st_size - (size_t)offset;
         }
+    }
 
-        /*
-         * When an offset is provide, jump to this offset.
-         */
-        if (offset > 0 && result == TCL_OK) {
-            if (ns_lseek(fd, (off_t)offset, SEEK_SET) == -1) {
-                Ns_TclPrintfResult(interp, "cannot seek to position %ld", (long)offset);
-                result = TCL_ERROR;
-            }
-        }
-
-        if (result == TCL_OK) {
-            *fdPtr = fd;
-            *nrbytesPtr = nrbytes;
-
-        } else if (fd != NS_INVALID_FD) {
-            /*
-             * On invalid parameters, close the fd.
-             */
-            ns_close(fd);
-        }
+    if (result == TCL_OK) {
+        *fdPtr = fd;
+        *nrbytesPtr = nrbytes;
+    } else {
+        ns_close(fd);
     }
 
     return result;
@@ -11322,6 +11589,15 @@ NsAsyncWriterQueueEnable(void)
                 Ns_CondInit(&queuePtr->cond);
 
                 writerPtr->firstPtr = queuePtr;
+                writerPtr->drained = NS_TRUE;
+                Ns_AtomicUint32Init(&writerPtr->drainRequested, 0u);
+                Ns_AtomicUint64Init(&writerPtr->completed, 0u);
+                writerPtr->batchsize = (size_t)Ns_ConfigMemUnitRange(
+                    NS_GLOBAL_CONFIG_PARAMETERS, "asynclogwriterbatchsize",
+                    "0", 0, 0, 16 * 1024 * 1024);
+                Ns_ConfigTimeUnitRange(NS_GLOBAL_CONFIG_PARAMETERS,
+                    "asynclogwriterflushinterval", "10ms",
+                    0, 1000, 60, 0, &writerPtr->flushinterval);
 
                 /*
                  * Create the trigger pipe before accepting submissions.
@@ -11358,7 +11634,10 @@ NsAsyncWriterQueueEnable(void)
         /*
          * Prevent re-enable during shutdown.
          */
-        if (!queuePtr->shutdown) {
+        if (writerPtr->pauses > 0u) {
+            writerPtr->pauses--;
+        }
+        if (writerPtr->pauses == 0u && writerPtr->drained && !queuePtr->shutdown) {
             queuePtr->stopped = NS_FALSE;
         }
         Ns_MutexUnlock(&queuePtr->lock);
@@ -11370,9 +11649,11 @@ NsAsyncWriterQueueEnable(void)
  *
  * NsAsyncWriterQueueDisable --
  *
- *      Stop accepting asynchronous write requests and request the writer
- *      thread to drain its queue. Wait up to the configured shutdown timeout
- *      for notification that draining has completed.
+ *      Stop accepting asynchronous write requests and wait up to the configured
+ *      shutdown timeout for the consumer's drain acknowledgement. Temporary
+ *      pauses are reference counted; each successful pause must be balanced by
+ *      Enable(). Failure owns no pause and the caller must not close/reuse fd.
+ *      Never hold a destination's producer mutex while waiting here.
  *
  *      When shutdown is NS_FALSE, the writer is disabled temporarily and
  *      may subsequently be re-enabled by NsAsyncWriterQueueEnable(). When
@@ -11393,7 +11674,8 @@ NsAsyncWriterQueueEnable(void)
  *      synchronous fallback; delayed wake operations remain harmless.
  *
  * Results:
- *      None.
+ *      NS_OK after a drain acknowledgement, NS_ERROR on timeout. A failed
+ *      temporary pause owns no reference; do not call Enable() for it.
  *
  * Side effects:
  *      Stops asynchronous queue admission, drains queued writes, and may
@@ -11402,52 +11684,56 @@ NsAsyncWriterQueueEnable(void)
  *
  *----------------------------------------------------------------------
  */
-void
+Ns_ReturnCode
 NsAsyncWriterQueueDisable(bool shutdown)
 {
-    AsyncWriter *writerPtr = AsyncWriterGet();
+    AsyncWriter  *writerPtr = AsyncWriterGet();
+    Ns_ReturnCode status = NS_OK;
 
     if (writerPtr != NULL) {
         SpoolerQueue *queuePtr = writerPtr->firstPtr;
         Ns_Time       timeout;
-
-        assert(queuePtr != NULL);
+        bool          trigger = NS_FALSE;
 
         Ns_GetTime(&timeout);
         Ns_IncrTime(&timeout, nsconf.shutdowntimeout.sec, nsconf.shutdowntimeout.usec);
-
         Ns_MutexLock(&queuePtr->lock);
 
-        /*
-         * A shutdown is permanent. The worker has either already exited or
-         * is in the process of exiting.
-         */
-        if (queuePtr->shutdown) {
-            Ns_MutexUnlock(&queuePtr->lock);
-            return;
+        if (!shutdown) {
+            writerPtr->pauses++;
         }
-
-        queuePtr->stopped = NS_TRUE;
-        queuePtr->shutdown = shutdown;
-
-        /*
-         * Trigger the writer thread to drain the queue and, for a permanent
-         * shutdown, exit.
+        if (!queuePtr->stopped) {
+            writerPtr->drained = NS_FALSE;
+            queuePtr->stopped = NS_TRUE;
+            trigger = NS_TRUE;
+        }
+        if (shutdown && !queuePtr->shutdown) {
+            queuePtr->shutdown = NS_TRUE;
+            trigger = NS_TRUE;
+        }
+        if (trigger) {
+            Ns_AtomicUint32StoreRelease(&writerPtr->drainRequested, 1u);
+            SockTrigger(queuePtr->pipe[1]);
+        }
+        /* Joining an existing shutdown must wait for its acknowledgement too.
+         * A failed temporary pause owns no reference and MUST NOT close fd.
          */
-        SockTrigger(queuePtr->pipe[1]);
-        (void)Ns_CondTimedWait(&queuePtr->cond, &queuePtr->lock,
-                               &timeout);
-
+        while (!writerPtr->drained) {
+            if (Ns_CondTimedWait(&queuePtr->cond, &queuePtr->lock,
+                                 &timeout) == NS_TIMEOUT && !writerPtr->drained) {
+                status = NS_ERROR;
+                if (!shutdown) {
+                    writerPtr->pauses--;
+                }
+                break;
+            }
+        }
         Ns_MutexUnlock(&queuePtr->lock);
-
-        /*
-         * Do not free writerPtr or queuePtr here. Producers may already
-         * have observed the global pointer, and the writer thread continues
-         * to access its context briefly after signaling that the queue was
-         * drained. Late writes see the stopped queue and use the synchronous
-         * fallback. The process reclaims this process-lifetime state.
-         */
     }
+    if (status != NS_OK) {
+        errno = ETIMEDOUT;
+    }
+    return status;
 }
 
 /*
@@ -11475,39 +11761,30 @@ NsAsyncWriterQueueDisable(bool shutdown)
 static Ns_ReturnCode
 AsyncWriteSynchronous(int fd, const char *buffer, size_t nbyte)
 {
-    Ns_ReturnCode status = NS_OK;
-    ssize_t       written;
+    int retries = 100;
 
-    written = ns_write(fd, buffer, nbyte);
-    if (unlikely(written != (ssize_t)nbyte)) {
-        int retries = 100;
+    while (nbyte > 0u) {
+        ssize_t written = ns_write(fd, buffer, nbyte);
 
-        /*
-         * Don't go into an infinite loop when multiple subsequent disk
-         * write operations return 0 (maybe disk full).
-         */
-        status = NS_ERROR;
-        do {
-            if (written < 0) {
-                ns_fprintf(stderr, "error during async write (fd %d): %s\n",
-                           fd, strerror(errno));
-                break;
+        if (unlikely(written < 0)) {
+            if (errno == EINTR && retries-- > 0) {
+                continue;
             }
-            /*
-             * All partial writes (written >= 0)
-             */
-            WriteWarningRaw("partial write", fd, nbyte, written);
+            ns_fprintf(stderr, "error during async write (fd %d): %s\n",
+                       fd, strerror(errno));
+            return NS_ERROR;
+        }
+        if (written == 0) {
+            if (retries-- <= 0) {
+                WriteWarningRaw("no progress", fd, nbyte, written);
+                return NS_ERROR;
+            }
+        } else {
             nbyte -= (size_t)written;
             buffer += written;
-            written = ns_write(fd, buffer, nbyte);
-            if (written == (ssize_t)nbyte) {
-                status = NS_OK;
-                break;
-            }
-        } while (retries-- > 0);
+        }
     }
-
-    return status;
+    return NS_OK;
 }
 
 /*
@@ -11545,8 +11822,6 @@ NsAsyncWritePrepare(const char *buffer, size_t nbyte)
     writePtr->data[nbyte] = '\0';
 
     writePtr->fd      = NS_INVALID_FD;
-    writePtr->buf     = writePtr->data;
-    writePtr->size    = nbyte;
     writePtr->bufsize = nbyte;
 
     return writePtr;
@@ -11562,7 +11837,10 @@ NsAsyncWritePrepare(const char *buffer, size_t nbyte)
  *
  *      Testing the stopped state and inserting the request are performed
  *      atomically under the queue lock. When the asynchronous writer is
- *      unavailable or stopped, the write is performed synchronously.
+ *      unavailable or stopped, the write is performed synchronously. A stopped
+ *      writer must first complete older writes to the same descriptor; this exceptional
+ *      fallback wait is bounded by the configured shutdown timeout. Timeout
+ *      consumes the request and returns NS_ERROR without writing it.
  *
  *      Ownership of preparedPtr is consumed on every return path. On a
  *      successful enqueue, ownership passes to the writer. Otherwise, the
@@ -11571,7 +11849,7 @@ NsAsyncWritePrepare(const char *buffer, size_t nbyte)
  * Results:
  *      NS_OK when the request was queued or written synchronously.
  *      NS_ERROR when the descriptor is invalid or the synchronous write
- *      could not write all data.
+ *      could not write all data, including a timeout waiting for the drain.
  *
  * Side effects:
  *      May enqueue data or perform synchronous I/O. When the writer must be
@@ -11605,6 +11883,24 @@ NsAsyncWriteSubmit(int fd, void *preparedPtr, void **wakeTokenPtr)
         if (writerPtr != NULL) {
             SpoolerQueue *queuePtr;
             bool          trigger;
+            AsyncWriterFdCache *cachePtr = NULL;
+            AsyncWriterFd *fdPtr = NULL, *candidate = NULL;
+            uint64_t     *submittedPtr;
+            bool          cacheMiss = NS_FALSE;
+
+            /* Common log descriptors need one indexed store, with no TLS
+             * lookup or allocation. Larger numbers retain sparse storage.
+             * Only access the pointed-to position under the queue mutex.
+             */
+            if ((size_t)fd < sizeof(writerPtr->fdPositions) / sizeof(uint64_t)) {
+                submittedPtr = &writerPtr->fdPositions[fd];
+            } else {
+                cachePtr = AsyncWriterFdCacheGet();
+                fdPtr = AsyncWriterFdCacheFind(cachePtr, fd);
+                cacheMiss = fdPtr == NULL;
+                candidate = cacheMiss ? AsyncWriterFdNew(fd) : NULL;
+                submittedPtr = fdPtr != NULL ? &fdPtr->submitted : NULL;
+            }
 
             writePtr->fd = fd;
             queuePtr = writerPtr->firstPtr;
@@ -11613,11 +11909,19 @@ NsAsyncWriteSubmit(int fd, void *preparedPtr, void **wakeTokenPtr)
             Ns_MutexLock(&queuePtr->lock);
 
             if (!queuePtr->stopped) {
+                if (submittedPtr == NULL) {
+                    fdPtr = AsyncWriterFdGet(writerPtr, fd, candidate);
+                    submittedPtr = &fdPtr->submitted;
+                }
+                /* Reuse the existing queued count instead of maintaining
+                 * another counter on every enqueue. The detached prefix
+                 * and this queue's position together identify the request.
+                 */
+                *submittedPtr = writerPtr->dequeued + ++writerPtr->stats.queued;
                 trigger = queuePtr->sockPtr == NULL;
 
                 writePtr->nextPtr = queuePtr->sockPtr;
                 queuePtr->sockPtr = writePtr;
-                writerPtr->stats.queued++;
 
                 if (trigger) {
                     /*
@@ -11628,10 +11932,71 @@ NsAsyncWriteSubmit(int fd, void *preparedPtr, void **wakeTokenPtr)
                 }
 
                 Ns_MutexUnlock(&queuePtr->lock);
+                if (cacheMiss) {
+                    AsyncWriterFdCacheRemember(cachePtr, fdPtr, candidate);
+                }
                 return NS_OK;
             }
 
+            /*
+             * Only older writes to this descriptor constrain fallback order.
+             * The single consumer completes a FIFO prefix and publishes its
+             * position without taking the queue lock. Comparing this fd's
+             * last submitted position with that prefix avoids per-fd atomics
+             * and still releases an unrelated destination immediately.
+             * Short timed waits avoid a lost notification: descriptor progress
+             * can advance before the global drain's final broadcast, and a
+             * later write to a different descriptor can still be blocked.
+             */
+            {
+                uint64_t       target;
+                Ns_Time        timeout = {0, 0};
+                bool           haveTimeout = NS_FALSE;
+
+                if (cacheMiss) {
+                    fdPtr = AsyncWriterFdGet(writerPtr, fd, NULL);
+                    submittedPtr = fdPtr != NULL ? &fdPtr->submitted : NULL;
+                }
+                target = submittedPtr != NULL ? *submittedPtr : 0u;
+
+                while (Ns_AtomicUint64LoadAcquire(&writerPtr->completed) < target) {
+                    Ns_Time now, wake;
+
+                    Ns_GetTime(&now);
+                    if (!haveTimeout) {
+                        timeout = now;
+                        Ns_IncrTime(&timeout, nsconf.shutdowntimeout.sec,
+                                    nsconf.shutdowntimeout.usec);
+                        haveTimeout = NS_TRUE;
+                    }
+                    if (Ns_DiffTime(&now, &timeout, NULL) >= 0) {
+                        /* Completion may have advanced while this producer
+                         * was descheduled between the predicate and clock.
+                         */
+                        if (Ns_AtomicUint64LoadAcquire(&writerPtr->completed) >= target) {
+                            break;
+                        }
+                        Ns_MutexUnlock(&queuePtr->lock);
+                        if (cacheMiss) {
+                            AsyncWriterFdCacheRemember(cachePtr, fdPtr, candidate);
+                        }
+                        AsyncWriterRelease(writePtr);
+                        ns_fprintf(stderr, "timeout waiting for async writer fd %d\n", fd);
+                        errno = ETIMEDOUT;
+                        return NS_ERROR;
+                    }
+                    wake = now;
+                    Ns_IncrTime(&wake, 0, 10000);
+                    if (Ns_DiffTime(&wake, &timeout, NULL) > 0) {
+                        wake = timeout;
+                    }
+                    (void)Ns_CondTimedWait(&queuePtr->cond, &queuePtr->lock, &wake);
+                }
+            }
             Ns_MutexUnlock(&queuePtr->lock);
+            if (cacheMiss) {
+                AsyncWriterFdCacheRemember(cachePtr, fdPtr, candidate);
+            }
         }
 
         /*
@@ -11770,7 +12135,8 @@ AsyncWriterRelease(AsyncWriteData *wdPtr)
  *
  * Side effects:
  *      Initializes the readiness flag and any synchronization resources
- *      required by its atomic implementation.
+ *      required by its atomic implementation, and allocates the descriptor
+ *      cache TLS key with its thread-exit cleanup procedure.
  *
  *----------------------------------------------------------------------
  */
@@ -11778,6 +12144,7 @@ static bool
 AsyncWriterInit(void)
 {
     Ns_AtomicUint32Init(&asyncWriterReady, 0u);
+    Ns_TlsAlloc(&asyncWriterFdTls, AsyncWriterFdCacheFree);
 
     return NS_TRUE;
 }
@@ -11820,61 +12187,393 @@ AsyncWriterGet(void)
 /*
  *----------------------------------------------------------------------
  *
- * AsyncWriterDrainList --
+ * AsyncWriterFdNew --
  *
- *      Drain a list of asynchronous write requests, clearing *listPtr
- *      before processing its entries. Attempt one write per request,
- *      report failed or incomplete writes through WriteWarningRaw(),
- *      and release each request regardless of the write result.
+ *      Prepare an unpublished descriptor entry before taking the queue lock.
  *
- *      Decrement *counterPtr for every request. When activeList is true,
- *      also decrement queuePtr->queuesize, since active requests are
- *      included in that count. The msg argument identifies the drain
- *      operation in write diagnostics.
+ * Results:
+ *      A newly allocated entry with no submitted FIFO position.
  *
- *      The caller must own the supplied list and provide any necessary
- *      synchronization for the counters. This function acquires no locks.
+ * Side effects:
+ *      Allocates memory outside the queue mutex.
+ *
+ *----------------------------------------------------------------------
+ */
+static AsyncWriterFd *
+AsyncWriterFdNew(int fd)
+{
+    AsyncWriterFd *fdPtr = ns_calloc(1u, sizeof(AsyncWriterFd));
+
+    fdPtr->fd = fd;
+    return fdPtr;
+}
+
+/*
+ *----------------------------------------------------------------------
+ *
+ * AsyncWriterFdGet --
+ *
+ *      Find the process-lifetime entry under the existing queue mutex. If
+ *      absent, register the caller's already initialized candidate, if any.
+ *      Only cache misses enter this registry; the warm enqueue path uses a
+ *      thread-private cache. No allocation or atomic initialization occurs
+ *      while the queue mutex is held.
+ *
+ * Results:
+ *      The registered entry, or NULL when absent without a candidate.
+ *
+ * Side effects:
+ *      May register candidate and update the shared last-entry cache. The
+ *      caller disposes of an unused candidate after releasing the mutex.
+ *
+ *----------------------------------------------------------------------
+ */
+static AsyncWriterFd *
+AsyncWriterFdGet(AsyncWriter *writerPtr, int fd, AsyncWriterFd *candidate)
+{
+    AsyncWriterFd *fdPtr = writerPtr->cachedFdPtr;
+    size_t        bucket = (unsigned int)fd % 64u;
+
+    if (fdPtr == NULL || fdPtr->fd != fd) {
+        for (fdPtr = writerPtr->fds[bucket]; fdPtr != NULL; fdPtr = fdPtr->nextPtr) {
+            if (fdPtr->fd == fd) {
+                break;
+            }
+        }
+        if (fdPtr == NULL && candidate != NULL) {
+            fdPtr = candidate;
+            fdPtr->nextPtr = writerPtr->fds[bucket];
+            writerPtr->fds[bucket] = fdPtr;
+        }
+        if (fdPtr != NULL) {
+            writerPtr->cachedFdPtr = fdPtr;
+        }
+    }
+    return fdPtr;
+}
+
+/*
+ *----------------------------------------------------------------------
+ *
+ * AsyncWriterFdCacheGet, AsyncWriterFdCacheFree --
+ *
+ *      Create/retrieve a thread-private descriptor cache, or release it at
+ *      thread exit. Native TLS avoids a library lookup on cache hits and
+ *      is cleared by the same cleanup callback. No pointer survives cleanup;
+ *      late TLS-cleanup logging can safely create a fresh cache.
+ *
+ * Results:
+ *      CacheGet returns the current thread's cache. CacheFree returns void.
+ *
+ * Side effects:
+ *      Allocate or release cache storage outside the queue mutex. Descriptor
+ *      entries are process-owned and are never freed by these functions.
+ *
+ *----------------------------------------------------------------------
+ */
+static AsyncWriterFdCache *
+AsyncWriterFdCacheGet(void)
+{
+#if defined(NS_THREAD_LOCAL)
+    AsyncWriterFdCache *cachePtr = asyncWriterFdCachePtr;
+#else
+    AsyncWriterFdCache *cachePtr = Ns_TlsGet(&asyncWriterFdTls);
+#endif
+
+    if (cachePtr == NULL) {
+        cachePtr = ns_calloc(1u, sizeof(AsyncWriterFdCache));
+        cachePtr->mask = 15u;
+        cachePtr->entries = ns_calloc(cachePtr->mask + 1u, sizeof(AsyncWriterFd *));
+        Ns_TlsSet(&asyncWriterFdTls, cachePtr);
+#if defined(NS_THREAD_LOCAL)
+        asyncWriterFdCachePtr = cachePtr;
+#endif
+    }
+    return cachePtr;
+}
+
+static void
+AsyncWriterFdCacheFree(void *arg)
+{
+    AsyncWriterFdCache *cachePtr = arg;
+
+#if defined(NS_THREAD_LOCAL)
+    if (asyncWriterFdCachePtr == cachePtr) {
+        asyncWriterFdCachePtr = NULL;
+    }
+#endif
+    ns_free(cachePtr->entries);
+    ns_free(cachePtr);
+}
+
+/*
+ *----------------------------------------------------------------------
+ *
+ * AsyncWriterFdCacheFind, AsyncWriterFdCachePut --
+ *
+ *      Look up or insert an immutable descriptor entry in thread-private
+ *      open-addressed storage. Grow before reaching half occupancy so warm
+ *      lookups do not depend on the shared registry's bucket chains. Call
+ *      only outside the queue mutex. Slots cache stable pointers across fd
+ *      reuse; mutable sequence state remains protected by the queue mutex.
+ *
+ * Results:
+ *      CacheFind returns the entry or NULL; CachePut returns void.
+ *
+ * Side effects:
+ *      CachePut may grow and rehash the private table. No locks are acquired.
+ *
+ *----------------------------------------------------------------------
+ */
+static AsyncWriterFd *
+AsyncWriterFdCacheFind(AsyncWriterFdCache *cachePtr, int fd)
+{
+    size_t slot = ((unsigned int)fd ^ ((unsigned int)fd >> 6)) & cachePtr->mask;
+    AsyncWriterFd *fdPtr;
+
+    while ((fdPtr = cachePtr->entries[slot]) != NULL) {
+        if (fdPtr->fd == fd) {
+            break;
+        }
+        slot = (slot + 1u) & cachePtr->mask;
+    }
+    return fdPtr;
+}
+
+static void
+AsyncWriterFdCachePut(AsyncWriterFdCache *cachePtr, AsyncWriterFd *fdPtr)
+{
+    size_t slot;
+
+    if (cachePtr->count * 2u >= cachePtr->mask + 1u) {
+        size_t oldSize = cachePtr->mask + 1u;
+        AsyncWriterFd **oldEntries = cachePtr->entries;
+
+        cachePtr->mask = oldSize * 2u - 1u;
+        cachePtr->entries = ns_calloc(cachePtr->mask + 1u, sizeof(AsyncWriterFd *));
+        cachePtr->count = 0u;
+        for (size_t i = 0u; i < oldSize; i++) {
+            if (oldEntries[i] != NULL) {
+                AsyncWriterFdCachePut(cachePtr, oldEntries[i]);
+            }
+        }
+        ns_free(oldEntries);
+    }
+    slot = ((unsigned int)fdPtr->fd ^ ((unsigned int)fdPtr->fd >> 6)) & cachePtr->mask;
+    while (cachePtr->entries[slot] != NULL) {
+        slot = (slot + 1u) & cachePtr->mask;
+    }
+    cachePtr->entries[slot] = fdPtr;
+    cachePtr->count++;
+}
+
+/*
+ *----------------------------------------------------------------------
+ *
+ * AsyncWriterFdCacheRemember --
+ *
+ *      Remember a resolved cache miss and dispose of a losing candidate.
+ *      Another producer may have registered that descriptor first. Called
+ *      after releasing the queue mutex, including the timeout/error path.
  *
  * Results:
  *      None.
  *
  * Side effects:
- *      Clears the supplied list, attempts writes, updates counters, and
- *      frees all requests. Short or failed writes are not retried.
+ *      May grow the private cache or free an unpublished candidate.
+ *      Registered entries remain process-owned.
  *
  *----------------------------------------------------------------------
  */
 static void
-AsyncWriterDrainList(AsyncWriteData **listPtr, size_t *counterPtr,
-                     SpoolerQueue *queuePtr, bool activeList,
-                     const char *msg)
+AsyncWriterFdCacheRemember(AsyncWriterFdCache *cachePtr, AsyncWriterFd *fdPtr,
+                           AsyncWriterFd *candidate)
 {
-    AsyncWriteData *curPtr, *nextPtr;
-
-    curPtr = *listPtr;
-    *listPtr = NULL;
-
-    while (curPtr != NULL) {
-        ssize_t written;
-
-        nextPtr = curPtr->nextPtr;
-
-        assert(*counterPtr > 0u);
-        (*counterPtr)--;
-
-        written = ns_write(curPtr->fd, curPtr->buf, curPtr->bufsize);
-        if (unlikely(written != (ssize_t)curPtr->bufsize)) {
-            WriteWarningRaw(msg, curPtr->fd, curPtr->bufsize, written);
-        }
-
-        if (activeList) {
-            assert(queuePtr->queuesize > 0);
-            queuePtr->queuesize--;
-        }
-
-        AsyncWriterRelease(curPtr);
-        curPtr = nextPtr;
+    if (candidate != NULL && candidate != fdPtr) {
+        ns_free(candidate);
     }
+    if (fdPtr != NULL) {
+        AsyncWriterFdCachePut(cachePtr, fdPtr);
+    }
+}
+
+/*
+ *----------------------------------------------------------------------
+ *
+ * AsyncWriterBatchFlush --
+ *
+ *      Write and clear a consumer-owned staging buffer before changing
+ *      descriptors, reaching the batch limit, or acknowledging a drain.
+ *      The caller owns the buffer and its counters. This function must be
+ *      called without the queue mutex; active jobs use the writer's size_t
+ *      gauge, not the socket queue's int counter.
+ *
+ * Results:
+ *      None. Write failures are reported directly to stderr by the write
+ *      helper, avoiding recursion through the logging subsystem.
+ *
+ * Side effects:
+ *      Performs file I/O, publishes the completed FIFO prefix, updates
+ *      active-job counters, and resets the supplied buffer length and job
+ *      count, including on write failure.
+ *
+ *----------------------------------------------------------------------
+ */
+static void
+AsyncWriterBatchFlush(AsyncWriter *writerPtr, int fd,
+                      const char *buffer, size_t *lengthPtr, size_t *jobsPtr)
+{
+    if (*jobsPtr > 0u) {
+        (void)AsyncWriteSynchronous(fd, buffer, *lengthPtr);
+        writerPtr->completedCount += *jobsPtr;
+        Ns_AtomicUint64StoreRelease(&writerPtr->completed, writerPtr->completedCount);
+        writerPtr->stats.writing -= *jobsPtr;
+        *lengthPtr = 0u;
+        *jobsPtr = 0u;
+    }
+}
+
+/*
+ *----------------------------------------------------------------------
+ *
+ * AsyncWriterBatchThread --
+ *
+ *      Run the asynchronous file consumer for both writer configurations.
+ *      With batching enabled, collect wakeups for a fixed interval, detach
+ *      once, and combine consecutive records up to the byte limit. With
+ *      batching disabled, detach immediately and write individual records.
+ *
+ *      A lifecycle-only atomic signal bypasses collection during a drain.
+ *      Intermediate wakeups and timer expiration acquire no queue locks.
+ *      Completion advances only through a contiguous FIFO prefix; batches
+ *      must not combine a descriptor's records across intervening requests.
+ *      Queue state is sampled while detaching under the queue mutex. In
+ *      particular, shutdown can only end the loop after its sampled drain
+ *      has completed and been acknowledged, never through a later unlocked
+ *      shutdown check. Producers retain the existing admission/wakeup path.
+ *
+ * Results:
+ *      None.
+ *
+ * Side effects:
+ *      Writes and releases queued requests, optionally allocates a staging
+ *      buffer, updates queue statistics, and acknowledges drain completion.
+ *      File I/O is always performed outside the queue mutex.
+ *
+ *----------------------------------------------------------------------
+ */
+static void
+AsyncWriterBatchThread(SpoolerQueue *queuePtr, AsyncWriter *writerPtr)
+{
+    char       *buffer = writerPtr->batchsize > 0u ? ns_malloc(writerPtr->batchsize) : NULL;
+    size_t      length = 0u, jobs = 0u;
+    int         fd = NS_INVALID_FD;
+    PollData    pdata;
+    bool        shutdown = NS_FALSE;
+
+    PollCreate(&pdata);
+    while (!shutdown) {
+        AsyncWriteData *listPtr, *fifoPtr = NULL;
+        bool            stopped;
+        Ns_Time         deadline;
+        int             timeout = 30000;
+        bool            collecting = NS_FALSE;
+
+        for (;;) {
+            PollReset(&pdata);
+            (void)PollSet(&pdata, queuePtr->pipe[0], (short)POLLIN, NULL);
+            (void)PollWait(&pdata, timeout);
+            if (PollIn(&pdata, 0)) {
+                char trigger;
+
+                if (ns_recv(queuePtr->pipe[0], &trigger, 1u, 0) != 1) {
+                    Ns_Fatal("asynclogwriter: trigger ns_recv() failed: %s",
+                             ns_sockstrerror(ns_sockerrno));
+                }
+                if (!collecting) {
+                    Ns_GetTime(&deadline);
+                    Ns_IncrTime(&deadline, writerPtr->flushinterval.sec,
+                                writerPtr->flushinterval.usec);
+                    collecting = NS_TRUE;
+                }
+            }
+            if ((writerPtr->batchsize == 0u && collecting)
+                || Ns_AtomicUint32LoadAcquire(&writerPtr->drainRequested) != 0u) {
+                break;
+            }
+            if (collecting) {
+                Ns_Time now, diff;
+
+                Ns_GetTime(&now);
+                if (Ns_DiffTime(&deadline, &now, &diff) <= 0) {
+                    break;
+                }
+                timeout = (int)(diff.sec * 1000 + (diff.usec + 999) / 1000);
+            }
+        }
+
+        Ns_MutexLock(&queuePtr->lock);
+        listPtr = queuePtr->sockPtr;
+        queuePtr->sockPtr = NULL;
+        writerPtr->dequeued += writerPtr->stats.queued;
+        writerPtr->stats.queued = 0u;
+        stopped = queuePtr->stopped;
+        shutdown = queuePtr->shutdown;
+        Ns_MutexUnlock(&queuePtr->lock);
+
+        while (listPtr != NULL) {
+            AsyncWriteData *nextPtr = listPtr->nextPtr;
+
+            Push(listPtr, fifoPtr);
+            listPtr = nextPtr;
+            writerPtr->stats.writing++;
+        }
+        while (fifoPtr != NULL) {
+            AsyncWriteData *curPtr = fifoPtr;
+
+            fifoPtr = curPtr->nextPtr;
+            if (jobs > 0u
+                && (fd != curPtr->fd
+                    || curPtr->bufsize > writerPtr->batchsize - length)) {
+                AsyncWriterBatchFlush(writerPtr, fd, buffer, &length, &jobs);
+            }
+            if (curPtr->bufsize >= writerPtr->batchsize) {
+                (void)AsyncWriteSynchronous(curPtr->fd, curPtr->data, curPtr->bufsize);
+                Ns_AtomicUint64StoreRelease(&writerPtr->completed, ++writerPtr->completedCount);
+                writerPtr->stats.writing--;
+            } else {
+                fd = curPtr->fd;
+                memcpy(buffer + length, curPtr->data, curPtr->bufsize);
+                length += curPtr->bufsize;
+                jobs++;
+                if (length == writerPtr->batchsize) {
+                    AsyncWriterBatchFlush(writerPtr, fd, buffer, &length, &jobs);
+                }
+            }
+            AsyncWriterRelease(curPtr);
+        }
+        if (jobs > 0u) {
+            AsyncWriterBatchFlush(writerPtr, fd, buffer, &length, &jobs);
+        }
+        if (stopped) {
+            Ns_MutexLock(&queuePtr->lock);
+            writerPtr->drained = NS_TRUE;
+            if (!queuePtr->shutdown) {
+                Ns_AtomicUint32StoreRelease(&writerPtr->drainRequested, 0u);
+                /* A timed-out pause relinquished ownership without reopening
+                 * admission while the old drain was still in progress.
+                 */
+                if (writerPtr->pauses == 0u) {
+                    queuePtr->stopped = NS_FALSE;
+                }
+            }
+            Ns_CondBroadcast(&queuePtr->cond);
+            Ns_MutexUnlock(&queuePtr->lock);
+        }
+    }
+    ns_free(buffer);
+    PollFree(&pdata);
+    Ns_Log(Notice, "exiting");
 }
 
 /*
@@ -11882,7 +12581,7 @@ AsyncWriterDrainList(AsyncWriteData **listPtr, size_t *counterPtr,
  *
  * AsyncWriterThread --
  *
- *      Thread that implements nonblocking write operations to files
+ *      Thread entry point for asynchronous writes to log files
  *
  * Results:
  *      None.
@@ -11895,197 +12594,15 @@ AsyncWriterDrainList(AsyncWriteData **listPtr, size_t *counterPtr,
 static void
 AsyncWriterThread(void *arg)
 {
-    SpoolerQueue   *queuePtr = (SpoolerQueue*)arg;
-    char            charBuffer[1];
-    int             pollTimeout;
-    Ns_ReturnCode   status;
-    bool            stopping = NS_FALSE;
-    AsyncWriteData *curPtr, *nextPtr, *writePtr = NULL;
-    PollData        pdata;
-    AsyncWriter    *writerPtr = AsyncWriterGet();
+    SpoolerQueue *queuePtr = (SpoolerQueue *)arg;
+    AsyncWriter  *writerPtr = AsyncWriterGet();
 
     assert(writerPtr != NULL);
 
     Ns_ThreadSetName("-asynclogwriter%d-", queuePtr->id);
     queuePtr->threadName = Ns_ThreadGetName();
 
-    /*
-     * Allocate and initialize controlling variables
-     */
-
-    PollCreate(&pdata);
-
-    /*
-     * Loop forever until signaled to shutdown and all
-     * connections are complete and gracefully closed.
-     */
-
-    while (!stopping) {
-
-        /*
-         * Always listen to the trigger pipe. We could as well perform
-         * in the writer thread async write operations, but for the
-         * effect of reducing latency in connection threads, this is
-         * not an issue. To keep things simple, we perform the
-         * typically small write operations without testing for POLLOUT.
-         */
-
-        PollReset(&pdata);
-        (void)PollSet(&pdata, queuePtr->pipe[0], (short)POLLIN, NULL);
-
-        if (writePtr == NULL) {
-            pollTimeout = 30 * 1000;
-        } else {
-            pollTimeout = 0;
-        }
-
-        /*
-         * Wait for data
-         */
-        /*n =*/ (void) PollWait(&pdata, pollTimeout);
-
-        /*
-         * Select and drain the trigger pipe if necessary.
-         */
-        if (PollIn(&pdata, 0)) {
-            if (ns_recv(queuePtr->pipe[0], charBuffer, 1u, 0) != 1) {
-                Ns_Fatal("asynclogwriter: trigger ns_recv() failed: %s",
-                         ns_sockstrerror(ns_sockerrno));
-            }
-            if (queuePtr->stopped) {
-                AsyncWriteData *queuedPtr;
-
-                /*
-                 * Drain active writer jobs. These jobs are on writePtr and are counted
-                 * both in writerPtr->stats.writing and queuePtr->queuesize.
-                 */
-                AsyncWriterDrainList(&writePtr, &writerPtr->stats.writing,
-                                     queuePtr, NS_TRUE, "drain writer");
-
-                /*
-                 * Detach queued-but-not-yet-active jobs under the queue lock. These jobs
-                 * are counted in writerPtr->stats.queued, but not in queuePtr->queuesize.
-                 */
-                Ns_MutexLock(&queuePtr->lock);
-                queuedPtr = queuePtr->sockPtr;
-                queuePtr->sockPtr = NULL;
-                Ns_MutexUnlock(&queuePtr->lock);
-
-                AsyncWriterDrainList(&queuedPtr, &writerPtr->stats.queued,
-                                     queuePtr, NS_FALSE, "drain queue");
-
-                /*
-                 * Notify the caller, normally NsAsyncWriterQueueDisable(), that the
-                 * async writer queue has been drained.
-                 */
-                Ns_CondBroadcast(&queuePtr->cond);
-            }
-        }
-
-        /*
-         * Write to all available file descriptors
-         */
-
-        curPtr = writePtr;
-        writePtr = NULL;
-
-        while (curPtr != NULL) {
-            ssize_t written;
-
-            nextPtr = curPtr->nextPtr;
-            status = NS_OK;
-
-            QueueStatsDecr(writerPtr->stats.writing, "async writer writing");
-
-            /*
-             * Write the actual data and allow for partial write operations.
-             */
-            written = ns_write(curPtr->fd, curPtr->buf, curPtr->bufsize);
-            if (unlikely(written < 0)) {
-                status = NS_ERROR;
-            } else {
-                curPtr->size -= (size_t)written;
-                curPtr->nsent += written;
-                curPtr->bufsize -= (size_t)written;
-                if (curPtr->data != NULL) {
-                    curPtr->buf += written;
-                }
-            }
-
-            if (unlikely(status != NS_OK)) {
-                AsyncWriterRelease(curPtr);
-                queuePtr->queuesize--;
-            } else {
-
-                /*
-                 * The write operation was successful. Check if there
-                 * is some remaining data to write. If not we are done
-                 * with this request can release the write buffer.
-                 */
-                if (curPtr->size > 0u) {
-                    Push(curPtr, writePtr);
-                    writerPtr->stats.writing++;
-                } else {
-                    AsyncWriterRelease(curPtr);
-                    queuePtr->queuesize--;
-                }
-            }
-
-            curPtr = nextPtr;
-        }
-
-
-        /*
-         * Check for shutdown
-         */
-        stopping = queuePtr->shutdown;
-        if (stopping) {
-            curPtr = queuePtr->sockPtr;
-            assert(writePtr == NULL);
-            while (curPtr != NULL) {
-                ssize_t written = ns_write(curPtr->fd, curPtr->buf, curPtr->bufsize);
-                if (unlikely(written != (ssize_t)curPtr->bufsize)) {
-                    WriteWarningRaw("shutdown", curPtr->fd, curPtr->bufsize, written);
-                }
-                curPtr = curPtr->nextPtr;
-            }
-        } else {
-            /*
-             * Add freshly submitted jobs to the active writer list.
-             * Detach the complete list and update the queued-job gauge
-             * while holding the queue lock, then process the detached
-             * list after releasing the lock.  The detached list is
-             * private to this writer thread, keeping the producer-side
-             * critical section short.
-             */
-            Ns_MutexLock(&queuePtr->lock);
-            curPtr = queuePtr->sockPtr;
-            queuePtr->sockPtr = NULL;
-            writerPtr->stats.queued = 0u;
-            Ns_MutexUnlock(&queuePtr->lock);
-
-            while (curPtr != NULL) {
-                nextPtr = curPtr->nextPtr;
-
-                Push(curPtr, writePtr);
-                writerPtr->stats.writing++;
-
-                queuePtr->queuesize++;
-                curPtr = nextPtr;
-            }
-            queuePtr->curPtr = writePtr;
-        }
-
-    }
-
-    PollFree(&pdata);
-
-    Ns_MutexLock(&queuePtr->lock);
-    queuePtr->stopped = NS_TRUE;
-    Ns_MutexUnlock(&queuePtr->lock);
-
-    Ns_Log(Notice, "exiting");
-
+    AsyncWriterBatchThread(queuePtr, writerPtr);
 }
 
 /*
@@ -12308,12 +12825,24 @@ AsyncLogfileCloseObjCmd(ClientData UNUSED(clientData), Tcl_Interp *interp, TCL_S
         result = TCL_ERROR;
 
     } else {
-        int rc = ns_close(fd);
+        AsyncWriter *writerPtr = AsyncWriterGet();
+        bool asyncWriterEnabled = writerPtr != NULL;
+        int rc;
+
+        /* Drain staged records before fd can be closed and reused. */
+        if (asyncWriterEnabled && NsAsyncWriterQueueDisable(NS_FALSE) != NS_OK) {
+            Ns_TclPrintfResult(interp, "could not drain async writer before closing fd %d", fd);
+            return TCL_ERROR;
+        }
+        rc = ns_close(fd);
 
         if (rc != 0) {
             Ns_TclPrintfResult(interp, "could not close fd %d: %s",
                                fd, Tcl_PosixError(interp));
             result = TCL_ERROR;
+        }
+        if (asyncWriterEnabled) {
+            NsAsyncWriterQueueEnable();
         }
     }
     return result;

@@ -70,7 +70,7 @@ distfiles = $(SUBDIRS) doc tcl contrib include tests win win32 configure m4 \
 	Makefile Makefile.win32 autogen.sh install-sh missing aclocal.m4 configure.ac \
 	config.guess config.sub ca-bundle.crt \
 	index.adp returnnotice.adp \
-	README.md NEWS LICENSE naviserver.rdf naviserver.rdf.in \
+	README.md NEWS.md LICENSE naviserver.rdf naviserver.rdf.in \
 	version_include.man.in install-from-repository.tcl
 
 distconf = conf/sample-config.tcl.in conf/simple-config.tcl \
@@ -189,6 +189,10 @@ install-config: configs $(DESTDIR)$(NAVISERVER)/pages $(DESTDIR)$(NAVISERVER)/co
 	done
 	@for i in index.adp install-from-repository.tcl; do \
 		$(INSTALL_DATA) $$i $(DESTDIR)$(NAVISERVER)/pages/; \
+	done
+	@$(MKDIR) $(DESTDIR)$(NAVISERVER)/pages/doc
+	@for i in README.md NEWS.md; do \
+		$(INSTALL_DATA) $$i $(DESTDIR)$(NAVISERVER)/pages/doc/; \
 	done
 	$(INSTALL_SH) install-sh $(DESTDIR)$(INSTBIN)/
 

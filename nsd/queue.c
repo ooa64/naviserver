@@ -734,8 +734,34 @@ NsQueueConn(Sock *sockPtr, const Ns_Time *nowPtr)
         }
 
         /*
-         * Obtain an idle connection thread and publish the connection while
-         * holding tqueue.lock.
+         * Log request limits and legacy requests once admission is guaranteed
+         * and before
+         * handing ownership of the request to a connection thread.
+         */
+        if (sockPtr->reqPtr != NULL) {
+            const Request *reqPtr = sockPtr->reqPtr;
+
+            if (unlikely(reqPtr->overlongLineLength != 0u
+                         || (connPtr->flags & NS_CONN_ENTITYTOOLARGE) != 0u)) {
+                Tcl_DString limits;
+                char peer[NS_IPADDR_SIZE];
+
+                Tcl_DStringInit(&limits);
+                NsDriverAppendRequestLimitDiagnostic(&limits, sockPtr, connPtr->flags);
+                (void)ns_inet_ntop((struct sockaddr *)&sockPtr->sa, peer, sizeof(peer));
+                Ns_Log(Warning, "%s from peer %s%s", limits.string, peer,
+                       reqPtr->preHttp10 ? " [pre-HTTP/1.0]" : "");
+                Tcl_DStringFree(&limits);
+            } else if (reqPtr->preHttp10) {
+                Ns_Log(Notice, "pre-HTTP/1.0 request <%s>", reqPtr->request.line);
+            }
+        }
+
+        /*
+         * Hold the handoff mutex until the request is assigned to an idle
+         * thread or published on wqueue. Workers hold this same mutex from
+         * checking wqueue through publishing themselves as idle. Lock order
+         * when both are needed is tqueue.lock, then wqueue.lock.
          */
         Ns_MutexLock(&poolPtr->tqueue.lock);
 
@@ -752,9 +778,8 @@ NsQueueConn(Sock *sockPtr, const Ns_Time *nowPtr)
             Ns_AtomicUint32StoreRelease(&argPtr->state, (uint32_t)connThread_assigned);
         }
 
-        Ns_MutexUnlock(&poolPtr->tqueue.lock);
-
         if (argPtr != NULL) {
+            Ns_MutexUnlock(&poolPtr->tqueue.lock);
             /*
              * An idle thread was selected and its connection was published
              * under tqueue.lock. Check whether the pool should nevertheless
@@ -785,6 +810,7 @@ NsQueueConn(Sock *sockPtr, const Ns_Time *nowPtr)
             poolPtr->wqueue.wait.lastPtr = connPtr;
             (void)Ns_AtomicUint32FetchAddRelaxed(&poolPtr->wqueue.wait.num, 1u);
             Ns_MutexUnlock(&poolPtr->wqueue.lock);
+            Ns_MutexUnlock(&poolPtr->tqueue.lock);
 
             Ns_MutexLock(&poolPtr->threads.lock);
             poolPtr->stats.queued++;
@@ -848,6 +874,7 @@ NsQueueConn(Sock *sockPtr, const Ns_Time *nowPtr)
 
             if (logFullNotice) {
                 int idle, current;
+                const Ns_LogSeverity severity = poolPtr->wqueue.rejectoverrun ? Notice : Warning;
 
                 Ns_MutexLock(&poolPtr->threads.lock);
                 idle = poolPtr->threads.idle;
@@ -855,20 +882,20 @@ NsQueueConn(Sock *sockPtr, const Ns_Time *nowPtr)
                 Ns_MutexUnlock(&poolPtr->threads.lock);
 
                 if (suppressed > 0u) {
-                    Ns_Log(Notice,
+                    Ns_Log(severity,
                            "[%s pool %s] All available connections are used, waiting %d idle %d current %d"
-                           ", suppressed %" PRIu64 " repeated notices since last notice",
+                           ", suppressed %" PRIu64 " repeated pool-full events since last report",
                            poolPtr->servPtr->server,
-                           poolPtr->pool,
+                           NsPoolName(poolPtr->pool),
                            waiting,
                            idle,
                            current,
                            suppressed);
                 } else {
-                    Ns_Log(Notice,
+                    Ns_Log(severity,
                            "[%s pool %s] All available connections are used, waiting %d idle %d current %d",
                            poolPtr->servPtr->server,
-                           poolPtr->pool,
+                           NsPoolName(poolPtr->pool),
                            waiting,
                            idle,
                            current);
@@ -2286,18 +2313,26 @@ WakeupConnThreads(ConnPool *poolPtr) {
 
     NS_NONNULL_ASSERT(poolPtr != NULL);
 
-    Ns_MutexLock(&poolPtr->tqueue.lock);
+    /*
+     * Thread slots live for the lifetime of the pool. Inspect their atomic
+     * state without tqueue.lock: an idle trace can hold argPtr->lock while
+     * calling diagnostics which acquire tqueue.lock. Holding tqueue.lock
+     * while waiting for that worker would deadlock shutdown.
+     *
+     * Shutdown is already published before this scan. A worker becoming
+     * idle after its slot was inspected observes shutdown before waiting.
+     * A slot changing state before we signal needs at most a harmless
+     * spurious wakeup; no queue links or connection fields are accessed.
+     */
     for (i = 0; i < poolPtr->threads.max; i++) {
         ConnThreadArg *argPtr = &poolPtr->tqueue.args[i];
 
-        if (Ns_AtomicUint32LoadRelaxed(&argPtr->state) == connThread_idle) {
-            assert(argPtr->connPtr == NULL);
+        if (Ns_AtomicUint32LoadAcquire(&argPtr->state) == connThread_idle) {
             Ns_MutexLock(&argPtr->lock);
             Ns_CondSignal(&argPtr->cond);
             Ns_MutexUnlock(&argPtr->lock);
         }
     }
-    Ns_MutexUnlock(&poolPtr->tqueue.lock);
 }
 
 
@@ -2550,39 +2585,39 @@ NsConnThread(void *arg)
         assert(argPtr->connPtr == NULL);
         assert(Ns_AtomicUint32LoadRelaxed(&argPtr->state) == (uint32_t)connThread_ready);
 
+        /*
+         * Serialize the entire queued-work/idle transition with dispatchers.
+         * Otherwise a dispatcher can see no idle thread, then enqueue work
+         * after this worker saw an empty queue but before it becomes idle.
+         */
+        Ns_MutexLock(tqueueLockPtr);
+        connPtr = NULL;
+        Ns_MutexLock(wqueueLockPtr);
         if (poolPtr->wqueue.wait.firstPtr != NULL) {
-            connPtr = NULL;
-            Ns_MutexLock(wqueueLockPtr);
-            if (poolPtr->wqueue.wait.firstPtr != NULL) {
-                /*
-                 * There are waiting requests.  Pull the first connection of
-                 * the waiting list and assign it to the ConnThreadArg.
-                 */
-                connPtr = poolPtr->wqueue.wait.firstPtr;
-                poolPtr->wqueue.wait.firstPtr = connPtr->nextPtr;
-                if (poolPtr->wqueue.wait.lastPtr == connPtr) {
-                    poolPtr->wqueue.wait.lastPtr = NULL;
-                }
-                connPtr->nextPtr = NULL;
-                (void)Ns_AtomicUint32FetchSubAcqRel(&poolPtr->wqueue.wait.num, 1u);
-
-                Ns_AtomicUint32StoreRelaxed(&connPtr->state,
-                                            (uint32_t)NS_CONN_STATE_PREPARING);
+            /*
+             * There are waiting requests.  Pull the first connection of
+             * the waiting list and assign it to the ConnThreadArg.
+             */
+            connPtr = poolPtr->wqueue.wait.firstPtr;
+            poolPtr->wqueue.wait.firstPtr = connPtr->nextPtr;
+            if (poolPtr->wqueue.wait.lastPtr == connPtr) {
+                poolPtr->wqueue.wait.lastPtr = NULL;
             }
-            Ns_MutexUnlock(wqueueLockPtr);
+            connPtr->nextPtr = NULL;
+            (void)Ns_AtomicUint32FetchSubAcqRel(&poolPtr->wqueue.wait.num, 1u);
 
-            if (connPtr != NULL) {
-                Ns_MutexLock(tqueueLockPtr);
-                argPtr->connPtr = connPtr;
-                Ns_DListAppend(&connPtr->poolPtr->inuse, connPtr);
-                Ns_AtomicUint32StoreRelease(&argPtr->state,
-                                            (uint32_t)connThread_busy);
-                Ns_MutexUnlock(tqueueLockPtr);
-            }
+            Ns_AtomicUint32StoreRelaxed(&connPtr->state,
+                                        (uint32_t)NS_CONN_STATE_PREPARING);
+        }
+        Ns_MutexUnlock(wqueueLockPtr);
 
-            fromQueue = (connPtr != NULL);
-        } else {
-            fromQueue = NS_FALSE;
+        fromQueue = (connPtr != NULL);
+        if (fromQueue) {
+            argPtr->connPtr = connPtr;
+            Ns_DListAppend(&connPtr->poolPtr->inuse, connPtr);
+            Ns_AtomicUint32StoreRelease(&argPtr->state,
+                                        (uint32_t)connThread_busy);
+            Ns_MutexUnlock(tqueueLockPtr);
         }
 
         if (argPtr->connPtr == NULL) {
@@ -2595,9 +2630,8 @@ NsConnThread(void *arg)
             Ns_MutexUnlock(threadsLockPtr);
 
             /*
-             * Serialize insertion into the idle-thread queue.
+             * tqueueLockPtr is still held from the queued-work check.
              */
-            Ns_MutexLock(tqueueLockPtr);
 
             /*
              * Obtain the condition-variable mutex before making this thread
