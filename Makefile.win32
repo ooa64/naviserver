@@ -6,11 +6,11 @@
 #    automatically picks between Makefile.module (for Unix via Gnu
 #    make) and Makefile.win32 (for Window via nmake).
 #
-# 3. Run appropriate Microsoft build setup script.  E.g. one of these:
+# 2. Run appropriate Microsoft build setup script.  E.g. one of these:
 #    "C:\Program Files (x86)\Microsoft Visual Studio\2019\Community\VC\Auxiliary\Build\vcvars64.bat"
 #    "%ProgramFiles%\Microsoft SDKs\Windows\v7.1\Bin\SetEnv.Cmd" /Debug /x64 /win7
 #
-# 4. Define environment variables
+# 3. Define environment variables
 #    TCLPATH - tcl install dir
 #    TCLLIB - tcl library name (tcl90.lib tclstub.lib)
 #    TCLSH - tcl shell (path\tclsh90.exe)
@@ -19,7 +19,7 @@
 #    OPENSSL - openssl install dir
 #    INSTALLDIR - install path
 #
-# 5. nmake -f Makefile.win32
+# 4. nmake -f Makefile.win32
 #
 
 !if "" == "$(TCLPATH)"
@@ -125,7 +125,7 @@ NMAKE = nmake /nologo TCLPATH="$(TCLPATH)" TCLLIB="$(TCLLIB)" LIB="$(LIB)" DEBUG
 # module/Makefile.win32 files.
 # --atp@piskorski.com, 2014/10/10 17:25 EDT
 
-core_targets = _nsthread _nsd _nscgi _nscp _nsdb _nsdbtest _nssock _nslog _nsperm _nsssl _nsproxy _quic
+core_targets = _nsthread _nsd _nscgi _nscp _nsdb _nsdbtest _nssock _nslog _nsperm _nsssl _nsproxy
 module_targets = _nsoracle _nszlib
 
 tgts_core_clean = $(core_targets:_=C)
@@ -190,7 +190,7 @@ _cert_client: _cert_ca certificates\client.crt
 certificates\ca.crt:
 	-@mkdir certificates
 	@openssl genrsa -out certificates\ca.key 4096
-	@openssl req -new -key certificates\ca.key -out certificates\ca.csr -subj "/CN=NaviServer Demo CA"
+	@openssl req -new -config $(SSLCONFIG) -key certificates\ca.key -out certificates\ca.csr -subj "/CN=NaviServer Demo CA"
 	@echo [ca_ext] > certificates\ca.ext
 	@echo basicConstraints = critical, CA:TRUE >> certificates\ca.ext
 	@echo keyUsage = critical, keyCertSign, cRLSign >> certificates\ca.ext
@@ -200,7 +200,7 @@ certificates\ca.crt:
 certificates\server.crt:
 	@openssl genrsa -out certificates\server.key 2048
 	@openssl rsa -in certificates\server.key -pubout -out certificates\server-public.pem
-	@openssl req -new -key certificates\server.key -out certificates\server.csr -subj "/CN=localhost"
+	@openssl req -new -config $(SSLCONFIG) -key certificates\server.key -out certificates\server.csr -subj "/CN=localhost"
 	@echo [server_ext] > certificates\server.ext
 	@echo basicConstraints = CA:FALSE >> certificates\server.ext
 	@echo keyUsage = digitalSignature, keyEncipherment >> certificates\server.ext
@@ -216,7 +216,7 @@ certificates\server.crt:
 
 certificates\client.crt:
 	@openssl genrsa -out certificates\client.key 2048
-	@openssl req -new -key certificates\client.key -out certificates\client.csr -subj "/CN=test-client"
+	@openssl req -new -config $(SSLCONFIG) -key certificates\client.key -out certificates\client.csr -subj "/CN=test-client"
 	@echo [client_ext] > certificates\client.ext
 	@echo basicConstraints = CA:FALSE >> certificates\client.ext
 	@echo keyUsage = digitalSignature >> certificates\client.ext
@@ -241,12 +241,14 @@ _test_cert: _cert
 
 _test: _test_cert
 	setlocal
+	set LANG=C
 	set PATH=$(_path)
-	$(PWD)\nsd\nsd.exe -c -t $(PWD)/tests/test.nscfg $(PWD)/tests/all.tcl -notfile ns_proxy.test $(TESTFLAGS) 1>> test-win-out-0.txt 2>&1
+	$(PWD)\nsd\nsd.exe -c -t $(PWD)/tests/test.nscfg $(PWD)/tests/all.tcl -notfile ns_proxy.test $(TESTFLAGS)
 	endlocal
 
 _test_one: _test_cert
 	setlocal
+	set LANG=C
 	set PATH=$(_path)
 	$(PWD)\nsd\nsd.exe -c -t $(PWD)/tests/test.nscfg $(PWD)/tests/all.tcl -verbose sp -file ns_thread.test
 	endlocal
