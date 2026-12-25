@@ -410,6 +410,8 @@ typedef struct ConnCtx {
     bool            settings_seen;             /* peer SETTINGS frame processed */
     bool            wants_write;               /* owned by the QUIC thread */
     bool            expecting_send;            /* set when request dispatched to app */
+    bool            preserve_response;         /* sticky: dispatched a request or queued a response */
+    bool            shutdown_rejected_incomplete; /* shutdown rejected an incomplete request */
     bool            conn_closed;
     bool            shutdownReported;          /* Shutdown diagnostic already emitted. */
     int             last_sd; // intermediate, for debuggung in ossl_conn_maybe_log_first_shutdown
@@ -663,7 +665,7 @@ static bool            StreamCtxIsBidi(const StreamCtx *sc) NS_GNUC_NONNULL(1);
  *----------------------------------------------------------------------
  */
 static void            PollsetInit(NsTLSConfig *dc) NS_GNUC_NONNULL(1);
-static void            PollsetFree(NsTLSConfig *dc) NS_GNUC_NONNULL(1) NS_GNUC_UNUSED;
+static void            PollsetFree(NsTLSConfig *dc) NS_GNUC_NONNULL(1);
 
 static inline void     PollsetEnsurePollCapacity(NsTLSConfig *dc) NS_GNUC_NONNULL(1);
 static inline size_t   PollsetCount(const NsTLSConfig *dc) NS_GNUC_NONNULL(1);
@@ -693,6 +695,7 @@ static inline void     PollsetUpdateConnPollInterest(ConnCtx *cc) NS_GNUC_NONNUL
 static size_t          PollsetHandleListenerEvents(NsTLSConfig *dc, size_t poll_result_count) NS_GNUC_NONNULL(1);
 static void            PollsetMarkDead(ConnCtx *cc, SSL *conn, const char *msg) NS_GNUC_NONNULL(1,2);
 static void            PollsetSweep(NsTLSConfig *dc, size_t poll_result_count) NS_GNUC_NONNULL(1);
+static void            PollsetFreeDeadItems(NsTLSConfig *dc) NS_GNUC_NONNULL(1);
 static void            PollsetReapConnection(NsTLSConfig *dc, ConnCtx *cc, const char *reason) NS_GNUC_NONNULL(1,2,3);
 static bool            PollsetHasDeferredStreamForConn(const NsTLSConfig *dc, const ConnCtx *cc) NS_GNUC_NONNULL(1,2);
 
@@ -708,6 +711,17 @@ static void NsTimeToTimeval(const Ns_Time *src, struct timeval *dst) NS_GNUC_NON
 
 static Ns_Set *SockEnsureReqHeaders(StreamCtx *sc) NS_GNUC_NONNULL(1);
 static Ns_ReturnCode SockDispatchFinishedRequest(StreamCtx *sc)  NS_GNUC_NONNULL(1);
+
+static void  QuicDriverStartDrain(NsTLSConfig *dc) NS_GNUC_NONNULL(1);
+static bool  QuicDriverHasLiveRequests(const NsTLSH3Config *h3) NS_GNUC_NONNULL(1);
+static void  QuicDriverForceCloseTime(const Ns_Time *startedPtr, const Ns_Time *deadlinePtr, Ns_Time *forcePtr)
+    NS_GNUC_NONNULL(1,2,3);
+static int   QuicDriverPoll(Driver *drvPtr, NsTLSH3Config *h3, size_t numitems,
+                           const struct timeval *timeoutPtr, size_t *resultPtr)
+    NS_GNUC_NONNULL(1,2,4,5);
+static bool  QuicDriverFinishShutdown(Driver *drvPtr, NsTLSConfig *dc, TCL_SIZE_T nrBindaddrs,
+                                      const Ns_Time *forcePtr, const Ns_Time *deadlinePtr)
+    NS_GNUC_NONNULL(1,2,4,5);
 
 static Ns_ThreadProc QuicThread;
 static Ns_DriverListenProc Listen;
@@ -3967,18 +3981,20 @@ h3_conn_write_step(ConnCtx *cc)
          * UDP socket probes.
          */
         {
-            const size_t pending =
-                SharedPendingUnreadBytes(&sc->sh);
+            const SharedTxStatus status = SharedTxStatusRead(&sc->sh);
 
             /*
              * The data-reader callback serves a stream at most once in one
-             * h3_conn_write_step() call. If body data remains in tx_pending,
-             * schedule another local nghttp3 pass. This is not an OpenSSL
-             * write-readiness condition, so do not keep W armed for it.
+             * h3_conn_write_step() call. The producer may have filled
+             * tx_queued while this pass drained tx_pending. Schedule
+             * another local pass for either queue; this does not depend
+             * on OpenSSL write readiness.
              */
             if (!hit_want
+                && !sc->transport_blocked
                 && StreamCtxIsBidi(sc)
-                && pending > 0u) {
+                && !H3_IO_HAS(sc, H3_IO_TX_FIN | H3_IO_RESET)
+                && SharedTxStatusHasData(&status)) {
 
                 SharedRequestResume(&cc->shared, &sc->sh,
                                     h3_stream_id(sc));
@@ -3986,10 +4002,11 @@ h3_conn_write_step(ConnCtx *cc)
 
                 Ns_Log(Ns_LogQuicDebug,
                        "[%lld] H3[%lld] scheduling local retry, "
-                       "pending %zu",
+                       "queued %d pending %zu",
                        (long long)dc->iter,
                        (long long)sc->quic_sid,
-                       pending);
+                       status.queued,
+                       status.pending_bytes);
             }
         }
 
@@ -5564,6 +5581,7 @@ h3_stream_submit_ready_headers(StreamCtx *sc)
         return -1;
     }
 
+    cc->preserve_response = NS_TRUE;
     Ns_AtomicUint32StoreRelaxed(&sc->hdrs_submitted, 1u);
 
     /* We can free the array; backing bytes live in resp_nv_store */
@@ -6060,7 +6078,7 @@ h3_conn_wake(void *arg)
     assert(dc != NULL);
     h3 = &dc->u.h3;
 
-    if (h3->waker_fd < 0 || h3->waker_addrlen == 0) {
+    if (h3->waker_fd == NS_INVALID_SOCKET || h3->waker_addrlen == 0) {
         Ns_Log(Warning,
                "[%lld] H3: h3_conn_wake not initialized",
                (long long)dc->iter);
@@ -6579,6 +6597,9 @@ on_end_headers(nghttp3_conn *UNUSED(conn), int64_t stream_id, int fin,
                (long long)stream_id, (void*)sockPtr, peer);
 
         result = NsDispatchRequest(sockPtr);
+        if (result != NS_TIMEOUT) {
+            cc->preserve_response = NS_TRUE;
+        }
 
         if (result == NS_OK) {
             /* Keep the dispatch claim. */
@@ -8870,6 +8891,52 @@ PollsetSweep(NsTLSConfig *dc, size_t poll_result_count)
         }
     }
 
+    PollsetFreeDeadItems(dc);
+
+    if (poll_result_count > 0) {
+        /*
+         * Omit debug for timeouts
+         */
+        Ns_Log(Ns_LogQuicDebug, "[%lld] PollsetSweep DONE"
+               " ssl %zu"
+               " mutex %zu"
+               " shared_mutex %zu"
+               " dead %zu"
+               " conns %zu",
+               (long long)dc->iter,
+               h3->ssl_items.size,
+               h3->mutex_items.size,
+               h3->shared_mutex_items.size,
+               h3->dead_items.size,
+               h3->conns.size
+               );
+    }
+}
+
+/*
+ *----------------------------------------------------------------------
+ *
+ * PollsetFreeDeadItems --
+ *
+ *      Free detached stream SSL objects before freeing their parent
+ *      connections. Leave streams with outstanding delivery references
+ *      and their parent connections on the deferred cleanup list.
+ *
+ * Results:
+ *      None.
+ *
+ * Side effects:
+ *      Releases eligible stream and connection resources and compacts
+ *      the deferred cleanup list.
+ *
+ *----------------------------------------------------------------------
+ */
+static void
+PollsetFreeDeadItems(NsTLSConfig *dc)
+{
+    NsTLSH3Config *h3 = &dc->u.h3;
+    size_t         i;
+
     /* Now it's safe to actually free the SSL objects. */
     /*
      * Free eligible stream SSL objects first.
@@ -8982,25 +9049,6 @@ PollsetSweep(NsTLSConfig *dc, size_t poll_result_count)
                 }
             }
         }
-    }
-
-    if (poll_result_count > 0) {
-        /*
-         * Omit debug for timeouts
-         */
-        Ns_Log(Ns_LogQuicDebug, "[%lld] PollsetSweep DONE"
-               " ssl %zu"
-               " mutex %zu"
-               " shared_mutex %zu"
-               " dead %zu"
-               " conns %zu",
-               (long long)dc->iter,
-               h3->ssl_items.size,
-               h3->mutex_items.size,
-               h3->shared_mutex_items.size,
-               h3->dead_items.size,
-               h3->conns.size
-               );
     }
 }
 
@@ -9275,6 +9323,9 @@ SockDispatchFinishedRequest(StreamCtx *sc)
         }
 
         result = NsDispatchRequest(sockPtr);
+        if (result != NS_TIMEOUT) {
+            sc->cc->preserve_response = NS_TRUE;
+        }
 
         if (result == NS_TIMEOUT) {
             /*
@@ -10001,10 +10052,383 @@ TLSConfigClone(const NsTLSConfig *source)
     dc->u.h3.npoll          = (size_t)-1;
     dc->u.h3.nr_listeners   = 0u;
     dc->u.h3.progress_epoch = 0u;
+    dc->u.h3.waker_fd       = NS_INVALID_SOCKET;
 
     PollsetInit(dc);
 
     return dc;
+}
+
+/*
+ *----------------------------------------------------------------------
+ *
+ * QuicDriverStartDrain --
+ *
+ *      Begin draining the HTTP/3 driver. Stop accepting new connections,
+ *      queue GOAWAY on established connections, and reject request
+ *      streams that have not been dispatched. Keep the UDP listeners
+ *      open so already dispatched requests can finish.
+ *
+ * Results:
+ *      None.
+ *
+ * Side effects:
+ *      Changes listener poll interest, schedules GOAWAY frames for
+ *      transmission, and resets and detaches undispatched request
+ *      streams.
+ *
+ *----------------------------------------------------------------------
+ */
+static void
+QuicDriverStartDrain(NsTLSConfig *dc)
+{
+    NsTLSH3Config *h3 = &dc->u.h3;
+    size_t         i;
+
+    for (i = 0u; i < h3->nr_listeners; i++) {
+        h3->poll_items[i].events &= ~SSL_POLL_EVENT_IC;
+    }
+
+    for (i = 0u; i < h3->conns.size; i++) {
+        ConnCtx *cc = h3->conns.data[i];
+
+        if (cc->handshake_done && cc->h3conn != NULL) {
+            /*
+             * Send the final GOAWAY immediately. There is no admission
+             * window between a shutdown notice and the final cutoff.
+             */
+            int rc = nghttp3_conn_shutdown(cc->h3conn);
+
+            if (rc == 0) {
+                cc->wants_write = NS_TRUE;
+            } else {
+                Ns_Log(Warning, "H3: could not queue GOAWAY: %s", nghttp3_strerror(rc));
+            }
+        }
+    }
+
+    /*
+     * An incomplete upload or a request waiting to be dispatched is
+     * not application work the server has committed to finish.
+     * Detaching leaves a hole in the pollset; it does not move slots.
+     */
+    for (i = h3->nr_listeners; i < PollsetCount(dc); i++) {
+        SSL *stream = h3->ssl_items.data[i];
+
+        if (stream != NULL) {
+            StreamCtx *sc = SSL_get_ex_data(stream, h3->sc_idx);
+
+            if (sc != NULL && sc->kind == H3_KIND_BIDI_REQ
+                && !H3_IO_HAS(sc, H3_IO_REQ_DISPATCHED)) {
+                const SSL_STREAM_RESET_ARGS args = {
+                    .quic_error_code = NGHTTP3_H3_REQUEST_REJECTED
+                };
+
+                if (!H3_IO_HAS(sc, H3_IO_RX_FIN | H3_IO_REQ_READY)) {
+                    sc->cc->shutdown_rejected_incomplete = NS_TRUE;
+                }
+                (void)SSL_stream_reset(stream, &args, sizeof(args));
+                (void)nghttp3_conn_shutdown_stream_read(sc->cc->h3conn, sc->h3_sid);
+                nghttp3_conn_shutdown_stream_write(sc->cc->h3conn, sc->h3_sid);
+                PollsetDetachStream(sc, "server shutdown: not dispatched");
+            }
+        }
+    }
+}
+
+/*
+ *----------------------------------------------------------------------
+ *
+ * QuicDriverHasLiveRequests --
+ *
+ *      Check whether any active QUIC connection still has a request
+ *      stream that needs servicing before transport shutdown.
+ *
+ * Results:
+ *      NS_TRUE if at least one request stream keeps its connection
+ *      alive, NS_FALSE otherwise.
+ *
+ * Side effects:
+ *      None.
+ *
+ *----------------------------------------------------------------------
+ */
+static bool
+QuicDriverHasLiveRequests(const NsTLSH3Config *h3)
+{
+    size_t i;
+
+    for (i = 0u; i < h3->conns.size; i++) {
+        ConnCtx *cc = h3->conns.data[i];
+
+        if (quic_conn_has_live_requests(cc)) {
+            return NS_TRUE;
+        }
+    }
+    return NS_FALSE;
+}
+
+/*
+ *----------------------------------------------------------------------
+ *
+ * QuicDriverForceCloseTime --
+ *
+ *      Leave time to attempt CONNECTION_CLOSE and release resources before
+ *      the main thread stops waiting for the driver. Reserve 10% of the
+ *      budget available when the stop was published, with a 50 ms minimum
+ *      and a 250 ms maximum. Use the entire budget for close when less
+ *      than 50 ms is available. The process deadline never moves.
+ *
+ * Results:
+ *      None.
+ *
+ * Side effects:
+ *      Stores the absolute cutoff for graceful draining in forcePtr.
+ *
+ *----------------------------------------------------------------------
+ */
+static void
+QuicDriverForceCloseTime(const Ns_Time *startedPtr, const Ns_Time *deadlinePtr,
+                         Ns_Time *forcePtr)
+{
+    Ns_Time budget;
+
+    *forcePtr = *startedPtr;
+    if (Ns_DiffTime(deadlinePtr, startedPtr, &budget) > 0) {
+        long reserve;
+
+        if (budget.sec >= 3) {
+            reserve = 250000L;
+        } else {
+            const long usec = (long)budget.sec * 1000000L + budget.usec;
+
+            reserve = MIN(250000L, MAX(50000L, usec / 10L));
+        }
+
+        *forcePtr = *deadlinePtr;
+        forcePtr->usec -= reserve;
+        Ns_AdjTime(forcePtr);
+        if (Ns_DiffTime(forcePtr, startedPtr, NULL) < 0) {
+            *forcePtr = *startedPtr;
+        }
+    }
+}
+
+/*
+ *----------------------------------------------------------------------
+ *
+ * QuicDriverPoll --
+ *
+ *      Poll OpenSSL for QUIC events and check for a server stop between
+ *      short waits. SSL_poll() cannot watch the driver's trigger socket.
+ *      Slice the wait at 10 ms so an idle poll cannot hide a short shutdown
+ *      budget. Keep the original poll timeout for the caller's maintenance
+ *      pass; an empty intermediate slice only checks the stop flag.
+ *      This bounds the poll wait, but cannot ensure the thread runs in time.
+ *
+ * Results:
+ *      The SSL_poll() result, or -1 if a stop request was observed between
+ *      slices. The caller must recheck the driver flags before polling again.
+ *
+ * Side effects:
+ *      Updates the pollset's returned events and the count in resultPtr.
+ *
+ *----------------------------------------------------------------------
+ */
+static int
+QuicDriverPoll(Driver *drvPtr, NsTLSH3Config *h3, size_t numitems,
+               const struct timeval *timeoutPtr, size_t *resultPtr)
+{
+    static const struct timeval maxSlice = {0, 10000};
+    struct timeval              slice = *timeoutPtr;
+    Ns_Time                     end;
+    int                         rc;
+
+    if (slice.tv_sec == 0 && slice.tv_usec <= maxSlice.tv_usec) {
+        return SSL_poll(h3->poll_items, numitems, sizeof(SSL_POLL_ITEM),
+                        &slice, SSL_POLL_FLAG_NO_HANDLE_EVENTS, resultPtr);
+    }
+
+    Ns_GetTime(&end);
+    Ns_IncrTime(&end, (time_t)timeoutPtr->tv_sec, (long)timeoutPtr->tv_usec);
+    slice = maxSlice;
+    for (;;) {
+        Ns_Time now, left;
+        bool    stopping;
+
+        rc = SSL_poll(h3->poll_items, numitems, sizeof(SSL_POLL_ITEM),
+                      &slice, SSL_POLL_FLAG_NO_HANDLE_EVENTS, resultPtr);
+        if (rc != 1 || *resultPtr > 0u) {
+            break;
+        }
+
+        Ns_MutexLock(&drvPtr->lock);
+        stopping = (drvPtr->flags & NS_DRIVER_THREAD_SHUTDOWN) != 0u;
+        Ns_MutexUnlock(&drvPtr->lock);
+        if (stopping) {
+            rc = -1;
+            break;
+        }
+
+        Ns_GetTime(&now);
+        if (Ns_DiffTime(&end, &now, &left) <= 0) {
+            break;
+        }
+        if (left.sec == 0 && left.usec < maxSlice.tv_usec) {
+            NsTimeToTimeval(&left, &slice);
+        }
+    }
+    return rc;
+}
+
+/*
+ *----------------------------------------------------------------------
+ *
+ * QuicDriverFinishShutdown --
+ *
+ *      Drive nonblocking QUIC shutdown so OpenSSL can flush pending
+ *      output and close the connections within the server's shutdown
+ *      deadline. Skip the stream flush when an incomplete request was
+ *      rejected and the connection has no response to preserve. At
+ *      the earlier cutoff, attempt a rapid close and stop waiting for
+ *      the peer. Use any remaining budget to release resources when
+ *      their owners finish.
+ *
+ * Results:
+ *      NS_TRUE if all transport resources were released. NS_FALSE if
+ *      outstanding delivery references require resources to remain
+ *      valid until process exit.
+ *
+ * Side effects:
+ *      Closes connections and wakes blocked producers as streams are
+ *      detached. Releases the listeners, wake socket, and pollset when
+ *      no outstanding delivery can still use them.
+ *
+ *----------------------------------------------------------------------
+ */
+static bool
+QuicDriverFinishShutdown(Driver *drvPtr, NsTLSConfig *dc,
+                         TCL_SIZE_T nrBindaddrs, const Ns_Time *forcePtr,
+                         const Ns_Time *deadlinePtr)
+{
+    NsTLSH3Config *h3 = &dc->u.h3;
+    struct pollfd  fds[MAX_LISTEN_ADDR_PER_DRIVER];
+    TCL_SIZE_T     j;
+    Ns_Time        peerDeadline;
+
+    /*
+     * Give clients a short opportunity to consume their final response
+     * and act on GOAWAY before initiating transport close ourselves.
+     * This wait never extends the server's deadline.
+     */
+    Ns_GetTime(&peerDeadline);
+    Ns_IncrTime(&peerDeadline, 0, 250000);
+
+    for (j = 0; j < nrBindaddrs; j++) {
+        fds[j].fd = drvPtr->listenfd[j];
+        fds[j].events = POLLIN;
+        fds[j].revents = 0;
+    }
+
+    for (;;) {
+        Ns_Time        now, left;
+        const Ns_Time *waitUntil;
+        bool           forceClose;
+        size_t         i = 0u, rapidAttempts = 0u;
+
+        Ns_GetTime(&now);
+        forceClose = Ns_DiffTime(forcePtr, &now, NULL) <= 0;
+
+        while (i < h3->conns.size) {
+            ConnCtx                   *cc = h3->conns.data[i];
+            SSL                       *conn = cc->h3ssl.conn;
+            const SSL_SHUTDOWN_EX_ARGS args = {
+                .quic_error_code = NGHTTP3_H3_NO_ERROR,
+                .quic_reason = "server shutdown"
+            };
+            uint64_t                  flags = SSL_SHUTDOWN_FLAG_NO_BLOCK;
+            int                       rc, sslError = SSL_ERROR_NONE;
+
+            if (forceClose) {
+                flags |= SSL_SHUTDOWN_FLAG_RAPID | SSL_SHUTDOWN_FLAG_NO_STREAM_FLUSH;
+            } else if (Ns_DiffTime(&peerDeadline, &now, NULL) > 0) {
+                flags |= SSL_SHUTDOWN_FLAG_WAIT_PEER;
+            } else if (cc->shutdown_rejected_incomplete && !cc->preserve_response) {
+                /*
+                 * The rejected request has no response to deliver. Do not
+                 * wait for acknowledgement of control stream output such
+                 * as GOAWAY. Keep the normal flush if a response may have
+                 * been sent: OpenSSL can still have unacknowledged bytes
+                 * after the request stream has left our pollset.
+                 */
+                flags |= SSL_SHUTDOWN_FLAG_NO_STREAM_FLUSH;
+            }
+
+            ERR_clear_error();
+            rc = SSL_shutdown_ex(conn, flags, &args, sizeof(args));
+            if (forceClose) {
+                (void)SSL_handle_events(conn);
+                rapidAttempts++;
+            } else if (rc < 0) {
+                sslError = SSL_get_error(conn, rc);
+            }
+
+            if (forceClose || rc == 1
+                || (rc < 0 && sslError != SSL_ERROR_WANT_READ
+                    && sslError != SSL_ERROR_WANT_WRITE)) {
+                h3_conn_mark_closing(cc);
+                /* Removes cc from h3->conns; revisit its index. */
+                PollsetReapConnection(dc, cc, "server shutdown");
+            } else {
+                i++;
+            }
+        }
+
+        if (rapidAttempts > 0u) {
+            Ns_Log(Notice, "%s: attempted rapid HTTP/3 close for %zu connection(s)",
+                   drvPtr->threadName, rapidAttempts);
+        }
+
+        /*
+         * Free streams before their parent connections. The sweep leaves
+         * delivery-owned streams (and their parents) on the deferred list.
+         */
+        PollsetFreeDeadItems(dc);
+        if (h3->conns.size == 0u && h3->dead_items.size == 0u) {
+            break;
+        }
+        Ns_GetTime(&now);
+        if (forceClose && Ns_DiffTime(deadlinePtr, &now, NULL) <= 0) {
+            Ns_Log(Notice, "H3: retaining driver resources for outstanding deliveries at shutdown");
+            return NS_FALSE;
+        }
+
+        waitUntil = forceClose ? deadlinePtr : forcePtr;
+        if (nrBindaddrs > 0 && Ns_DiffTime(waitUntil, &now, &left) > 0) {
+            time_t ms = Ns_TimeToMilliseconds(&left);
+
+            /*
+             * Wake on a QUIC datagram, and tick periodically for OpenSSL's
+             * timers and delivery references that are released by workers.
+             */
+            (void)ns_poll(fds, (NS_POLL_NFDS_TYPE)nrBindaddrs, (long)(ms > 20 ? 20 : ms));
+        }
+    }
+
+    for (j = 0; j < nrBindaddrs; j++) {
+        /* SSL_set_fd() installed a non-owning BIO. */
+        SSL_free(h3->ssl_items.data[j]);
+        ns_sockclose(drvPtr->listenfd[j]);
+        drvPtr->listenfd[j] = NS_INVALID_SOCKET;
+    }
+    if (h3->waker_fd != NS_INVALID_SOCKET) {
+        ns_sockclose(h3->waker_fd);
+        h3->waker_fd = NS_INVALID_SOCKET;
+    }
+    PollsetFree(dc);
+    h3->nr_listeners = 0u;
+    h3->npoll = (size_t)-1;
+    return NS_TRUE;
 }
 
 /*
@@ -10052,7 +10476,9 @@ QuicThread(void *arg)
     TCL_SIZE_T          nrBindaddrs;
     NsTLSConfig        *templateDc = drvPtr->arg, *dc;
     SSL_CTX            *h3ctx;
-    bool                stopping = NS_FALSE;
+    bool                draining = NS_FALSE;
+    Ns_Time             deadline = {0, 0};
+    Ns_Time             forceCloseAt = {0, 0};
     unsigned int        flags = NS_DRIVER_THREAD_STARTED;
     H3NoProgressWatch   watch = {0u, NS_FALSE};
     uint64_t            previous_epoch;
@@ -10129,10 +10555,46 @@ QuicThread(void *arg)
 
     polltimeout_ptr = &h3->idle_timeout;
 
-    while (!stopping) {
-        int      i, rc;
-        size_t   poll_result_count = SIZE_MAX, numitems;
-        uint64_t processed_event = 0;
+    while (nrBindaddrs > 0) {
+        int                   i, rc;
+        size_t                poll_result_count = SIZE_MAX, numitems;
+        uint64_t              processed_event = 0;
+        bool                  justStartedDrain = NS_FALSE;
+        struct timeval        deadlineTimeout;
+        const struct timeval *thisTimeout = polltimeout_ptr;
+
+        if (!draining) {
+            Ns_MutexLock(&drvPtr->lock);
+            draining = (drvPtr->flags & NS_DRIVER_THREAD_SHUTDOWN) != 0u;
+            if (draining) {
+                deadline = drvPtr->shutdownDeadline;
+                QuicDriverForceCloseTime(&drvPtr->shutdownStarted, &deadline, &forceCloseAt);
+            }
+            Ns_MutexUnlock(&drvPtr->lock);
+
+            justStartedDrain = draining;
+        }
+        if (draining) {
+            Ns_Time now, left;
+
+            Ns_GetTime(&now);
+            if (Ns_DiffTime(&forceCloseAt, &now, &left) <= 0
+                || (!justStartedDrain && !QuicDriverHasLiveRequests(h3))) {
+                break;
+            }
+            if (justStartedDrain) {
+                Ns_Log(Notice, "%s: draining HTTP/3 connections", drvPtr->threadName);
+                QuicDriverStartDrain(dc);
+                thisTimeout = &no_wait;
+            } else {
+                NsTimeToTimeval(&left, &deadlineTimeout);
+                if (deadlineTimeout.tv_sec < thisTimeout->tv_sec
+                    || (deadlineTimeout.tv_sec == thisTimeout->tv_sec
+                        && deadlineTimeout.tv_usec < thisTimeout->tv_usec)) {
+                    thisTimeout = &deadlineTimeout;
+                }
+            }
+        }
 
         /*
          * Process all the streams
@@ -10222,8 +10684,11 @@ QuicThread(void *arg)
         }
         */
 
-        rc = SSL_poll(h3->poll_items, numitems, sizeof(SSL_POLL_ITEM), polltimeout_ptr,
-                       SSL_POLL_FLAG_NO_HANDLE_EVENTS, &poll_result_count);
+        rc = QuicDriverPoll(drvPtr, h3, numitems, thisTimeout, &poll_result_count);
+        if (rc < 0) {
+            /* Observe the newly published stop before handling more events. */
+            continue;
+        }
 
         /*Ns_Log(Ns_LogQuicDebug, "[%lld] H3D SSL_poll returns rc %d with %ld items with events"
           (long long)dc->iter, rc, poll_result_count);*/
@@ -10395,7 +10860,9 @@ QuicThread(void *arg)
                 // incoming connection
                 Ns_Log(Ns_LogQuicDebug, "[%lld] H3D item %d: received POLL_EVENT_IC provided cc %p", (long long)dc->iter, i, (void*)cc);
 
-                quic_conn_handle_ic(s, drvPtr);
+                if (!draining) {
+                    quic_conn_handle_ic(s, drvPtr);
+                }
 
                 cc = SSL_get_ex_data(s, h3->cc_idx);
                 Ns_Log(Ns_LogQuicDebug, "[%lld] H3D item %d: received POLL_EVENT_IC processed", (long long)dc->iter, i);
@@ -10461,6 +10928,14 @@ QuicThread(void *arg)
                                 /* client-initiated unidirectional */
                                 PollsetAddStreamRegister(cc, stream, H3_KIND_CLIENT_UNI);
                                 QuicMemStatsIncr(&quicMemStats.counters.accept_stream);
+
+                            } else if (st == SSL_STREAM_TYPE_BIDI && draining) {
+                                const SSL_STREAM_RESET_ARGS args = {
+                                    .quic_error_code = NGHTTP3_H3_REQUEST_REJECTED
+                                };
+
+                                (void)SSL_stream_reset(stream, &args, sizeof(args));
+                                SSL_free(stream);
 
                             } else if (st == SSL_STREAM_TYPE_BIDI) {
                                 /* client-initiated request stream */
@@ -10792,11 +11267,14 @@ QuicThread(void *arg)
         }
     }
 
-    // Cleanup missing
+    flags = NS_DRIVER_THREAD_STOPPED;
+    if (!QuicDriverFinishShutdown(drvPtr, dc, nrBindaddrs, &forceCloseAt, &deadline)) {
+        flags |= NS_DRIVER_THREAD_DEFERRED_CLEANUP;
+    }
     Ns_Log(Notice, "exiting");
 
     Ns_MutexLock(&drvPtr->lock);
-    drvPtr->flags |= NS_DRIVER_THREAD_STOPPED;
+    drvPtr->flags |= flags;
     Ns_CondBroadcast(&drvPtr->cond);
     Ns_MutexUnlock(&drvPtr->lock);
 }
@@ -10913,23 +11391,18 @@ Listen(Ns_Driver *driver, const char *address, unsigned short port, int UNUSED(b
                sock);
 
         /*
-         * Initialize waker fd.
-         *
-         * Currently, the waker_fd is kept open, we have no shutdown function.
-         * it would be:
-         *
-         *   if (h3->waker_fd >= 0) {
-         *       ns_sockclose(h3->waker_fd);
-         *       h3->waker_fd = -1;
-         *    }
+         * Only one wake socket is needed per driver thread.
          */
-        h3->waker_fd = -1;
+        if (h3->waker_fd != NS_INVALID_SOCKET) {
+            ns_sockclose(h3->waker_fd);
+            h3->waker_fd = NS_INVALID_SOCKET;
+        }
         if (h3->waker_addrlen > 0) {
             const struct sockaddr *sa =
                 (const struct sockaddr *)&h3->waker_addr;
 
             h3->waker_fd = socket(sa->sa_family, SOCK_DGRAM, 0);
-            if (h3->waker_fd < 0) {
+            if (h3->waker_fd == NS_INVALID_SOCKET) {
                 Ns_Log(Error,
                        "H3: could not create wake socket: %s",
                        ns_sockstrerror(ns_sockerrno));

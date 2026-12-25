@@ -1347,6 +1347,15 @@ void NsDriverMapVirtualServers(void)
                      * without the port.
                      */
                     if (providedPort == drvPtr->defport) {
+                        /*
+                         * The parser removes the closing bracket from a
+                         * literal and points hostName inside the brackets.
+                         * Restore it while keeping the port delimiter NUL.
+                         */
+                        if (writableHost[0] == '[') {
+                            writableHost[portStart - writableHost - 2] = ']';
+                            hostName = writableHost;
+                        }
                         (void)ServerMapEntryAdd(dsPtr, hostName, servPtr, drvPtr, ctx,
                                                 (bool)STREQ(defserver, server));
                     }
@@ -1833,7 +1842,7 @@ NsStartDrivers(void)
  *
  * NsStopDrivers --
  *
- *      Trigger the DriverThread to begin shutdown.
+ *      Publish the server shutdown deadline and ask the drivers to stop.
  *
  * Results:
  *      None.
@@ -1846,22 +1855,25 @@ NsStartDrivers(void)
  */
 
 void
-NsStopDrivers(void)
+NsStopDrivers(const Ns_Time *deadlinePtr)
 {
     Driver *drvPtr;
-
-    NsAsyncWriterQueueDisable(NS_TRUE);
 
     for (drvPtr = firstDrvPtr; drvPtr != NULL;  drvPtr = drvPtr->nextPtr) {
         if ((drvPtr->flags & NS_DRIVER_THREAD_STARTED)) {
             Ns_MutexLock(&drvPtr->lock);
-            Ns_Log(Notice, "[driver:%s]: stopping", drvPtr->threadName);
+            Ns_GetTime(&drvPtr->shutdownStarted);
+            drvPtr->shutdownDeadline = *deadlinePtr;
             drvPtr->flags |= NS_DRIVER_THREAD_SHUTDOWN;
             Ns_CondBroadcast(&drvPtr->cond);
             Ns_MutexUnlock(&drvPtr->lock);
             SockTrigger(drvPtr->trigger[1]);
+            Ns_Log(Notice, "[driver:%s]: stopping", drvPtr->threadName);
         }
     }
+
+    /* Publish the driver stop before waiting for the async log writer. */
+    NsAsyncWriterQueueDisable(NS_TRUE);
 }
 
 
@@ -2525,6 +2537,13 @@ NsWaitDriversShutdown(const Ns_Time *toPtr)
                && driverStatus == NS_OK) {
             driverStatus = Ns_CondTimedWait(&drvPtr->cond, &drvPtr->lock, toPtr);
         }
+        /* A stop notification can coincide with the timed wait expiring. */
+        if ((drvPtr->flags & NS_DRIVER_THREAD_STOPPED) != 0u) {
+            driverStatus = NS_OK;
+        }
+        if ((drvPtr->flags & NS_DRIVER_THREAD_DEFERRED_CLEANUP) != 0u) {
+            status = NS_ERROR;
+        }
         Ns_MutexUnlock(&drvPtr->lock);
 
         if (driverStatus != NS_OK) {
@@ -2546,8 +2565,8 @@ NsWaitDriversShutdown(const Ns_Time *toPtr)
      * Destroy them only after every driver has completed its graceful
      * drain and its thread has been joined.
      *
-     * On timeout, retain all mappings until process termination because
-     * a driver or an outstanding request may still use them.
+     * On timeout or deferred cleanup, retain all mappings until process
+     * termination: a driver or an outstanding request may still use them.
      */
     if (status == NS_OK) {
         for (drvPtr = firstDrvPtr;

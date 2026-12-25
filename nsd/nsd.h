@@ -40,11 +40,12 @@ NS_EXTERN const char *NS_EMPTY_STRING;
 /*
  * Driver thread states.
  */
-#define NS_DRIVER_THREAD_STARTED        0x01u
-#define NS_DRIVER_THREAD_READY          0x02u
-#define NS_DRIVER_THREAD_STOPPED        0x04u
-#define NS_DRIVER_THREAD_SHUTDOWN       0x08u
-#define NS_DRIVER_THREAD_FAILED         0x10u
+#define NS_DRIVER_THREAD_STARTED          0x01u
+#define NS_DRIVER_THREAD_READY            0x02u
+#define NS_DRIVER_THREAD_STOPPED          0x04u
+#define NS_DRIVER_THREAD_SHUTDOWN         0x08u
+#define NS_DRIVER_THREAD_FAILED           0x10u
+#define NS_DRIVER_THREAD_DEFERRED_CLEANUP 0x20u
 
 /*
  * Various ADP option bits.
@@ -541,6 +542,8 @@ typedef struct Driver {
     unsigned int loggingFlags;          /* Logging control flags */
 
     unsigned int flags;                 /* Driver state flags. */
+    Ns_Time shutdownStarted;            /* Stop signal publication time, protected by lock. */
+    Ns_Time shutdownDeadline;           /* Absolute deadline, protected by lock. */
     Ns_Thread thread;                   /* Thread id to join on shutdown. */
     Ns_Cond cond;                       /* Cond to signal reader threads,
                                          * driver query, startup, and shutdown. */
@@ -1353,6 +1356,7 @@ typedef struct _NsHttpChunk {
 #define NS_HTTP_HEADERS_PENDING    (1u<<10)
 #define NS_HTTP_PARTIAL_RESULTS    (1u<<11)
 #define NS_HTTP_OUTPUT_ERROR       (1u<<12)
+#define NS_HTTP_CANCELLED          (1u<<13)
 
 /*
  * Definition of validity exceptions for accepting invalid peer certificates
@@ -1970,7 +1974,7 @@ NS_EXTERN void NsWriterMemStatsLog(uint64_t iter);
 NS_EXTERN void NsDriverStartSpoolers(Driver *drvPtr)
     NS_GNUC_NONNULL(1);
 
-NS_EXTERN void NsStopDrivers(void);
+NS_EXTERN void NsStopDrivers(const Ns_Time *deadlinePtr) NS_GNUC_NONNULL(1);
 NS_EXTERN void NsStopSpoolers(void);
 
 NS_EXTERN void NsWakeupDriver(const Driver *drvPtr) NS_GNUC_NONNULL(1);
