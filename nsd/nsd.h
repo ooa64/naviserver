@@ -41,11 +41,12 @@ NS_EXTERN const char *NS_EMPTY_STRING;
 /*
  * Driver thread states.
  */
-#define NS_DRIVER_THREAD_STARTED        0x01u
-#define NS_DRIVER_THREAD_READY          0x02u
-#define NS_DRIVER_THREAD_STOPPED        0x04u
-#define NS_DRIVER_THREAD_SHUTDOWN       0x08u
-#define NS_DRIVER_THREAD_FAILED         0x10u
+#define NS_DRIVER_THREAD_STARTED          0x01u
+#define NS_DRIVER_THREAD_READY            0x02u
+#define NS_DRIVER_THREAD_STOPPED          0x04u
+#define NS_DRIVER_THREAD_SHUTDOWN         0x08u
+#define NS_DRIVER_THREAD_FAILED           0x10u
+#define NS_DRIVER_THREAD_DEFERRED_CLEANUP 0x20u
 
 /*
  * Request lifecycle state for connection introspection.
@@ -298,6 +299,7 @@ typedef struct SpoolerQueue {
     NS_SOCKET            pipe[2];     /* Trigger to wakeup WriterThread/SpoolerThread */
     Ns_Mutex             lock;        /* Lock around spooled list */
     Ns_Cond              cond;        /* Cond for stopped flag */
+    Ns_AtomicUint32      wakePending; /* Driver writer hint: submissions or shutdown */
     Ns_Thread            thread;      /* Running WriterThread/Spoolerthread */
     int                  id;          /* Queue id */
     int                  queuesize;   /* Number of active sockets in the queue */
@@ -461,9 +463,9 @@ typedef struct {
     SpoolerQueue *curPtr;               /* Current spooler thread */
     int threads;                        /* Number of spooler threads to run */
     struct {
-        size_t queued;   /* Sockets queued for a spooler thread but not yet active. */
-        size_t reading;  /* Sockets currently on spooler read lists. */
-        size_t waiting;  /* Sockets waiting for queueing into a connection pool. */
+        Ns_AtomicUint32 queued;   /* Sockets queued for a spooler thread but not yet active. */
+        Ns_AtomicUint32 reading;  /* Sockets currently on spooler read lists. */
+        Ns_AtomicUint32 waiting;  /* Sockets waiting for queueing into a connection pool. */
     } stats;
 } DrvSpooler;
 
@@ -477,8 +479,8 @@ typedef struct {
     int                 rateLimit;      /* Limit transmission rate in KB/s for a writer job */
     NsWriterStreamState doStream;       /* Activate writer for HTML streaming */
     struct {
-        size_t queued;   /* Writer jobs queued for a writer thread but not yet active. */
-        size_t writing;  /* Writer jobs currently active in writer threads. */
+        Ns_AtomicUint32 queued;  /* Writer jobs queued but not yet active. */
+        Ns_AtomicUint32 writing; /* Writer jobs currently active. */
     } stats;
 } DrvWriter;
 
@@ -556,7 +558,7 @@ typedef struct Driver {
     int maxline;                        /* Maximum request line size */
     int maxheaders;                     /* Maximum number of request headers */
     Tcl_WideInt readahead;              /* Maximum request size in memory */
-    int queuesize;                      /* Current number of sockets in the queue */
+    Ns_AtomicUint32 queuesize;          /* Sockets accepted but not yet released */
     int maxqueuesize;                   /* Maximum number of sockets in the queue */
     int acceptsize;                     /* Number requests to accept at once */
     int sockacceptlog;                  /* Report, when more than this sockets are received in one step */
@@ -564,6 +566,8 @@ typedef struct Driver {
     unsigned int loggingFlags;          /* Logging control flags */
 
     unsigned int flags;                 /* Driver state flags. */
+    Ns_Time shutdownStarted;            /* Stop signal publication time, protected by lock. */
+    Ns_Time shutdownDeadline;           /* Absolute deadline, protected by lock. */
     Ns_Thread thread;                   /* Thread id to join on shutdown. */
     Ns_Cond cond;                       /* Cond to signal reader threads,
                                          * driver query, startup, and shutdown. */
@@ -579,7 +583,7 @@ typedef struct Driver {
     struct {
         Tcl_WideInt spooled;            /* Spooled incoming requests .. */
         Tcl_WideInt partial;            /* Partial operations */
-        Tcl_WideInt received;           /* Received requests */
+        Ns_AtomicUint64 received;       /* Requests counted by driver and spooler threads */
         Tcl_WideInt errors;             /* Dropped requests due to errors */
         /*
          * Current driver-thread state. These are gauges, not cumulative counters.
@@ -655,6 +659,7 @@ typedef struct Sock {
     Ns_SockState        recvSockState;    /* Results from the last recv operation */
     int                 tfd;              /* File descriptor with request contents */
     bool                keep;             /* Keep alive handling */
+    bool                recvErrorReported; /* Receive callback logged this failure */
     ssize_t             sendRejected;     /* handling of SSL_ERROR_WANT_WRITE */
     void               *sendRejectedBase; /* for retransmitting in case of SSL_ERROR_WANT_WRITE */
     unsigned int        deliveryRefs;     /* Nr of delivery objects/threads that may invoke sendProc */
@@ -749,11 +754,14 @@ typedef struct Conn {
 
     uintptr_t id;
     char idstr[TCL_INTEGER_SPACE + 4];
+    uintptr_t logThreadId;
 
     Ns_Time acceptTime;          /* timestamp, when the request was accepted */
     Ns_Time requestQueueTime;    /* timestamp, when the request was queued */
     Ns_Time requestDequeueTime;  /* timestamp, when the request was dequeued */
     Ns_Time filterDoneTime;      /* timestamp, after filters */
+    Ns_AtomicUint64 activeRunStart; /* handler start in microseconds, or zero */
+    Ns_AtomicUint64 activeWorkEnd;  /* end of filter/handler work, or zero */
     Ns_Time runDoneTime;         /* timestamp, after running main connection task */
 
     Ns_Time acceptTimeSpan;
@@ -843,6 +851,7 @@ typedef struct ConnPool {
             Conn           *firstPtr;
             Conn           *lastPtr;
             Ns_AtomicUint32 num;
+            uint32_t        peak;   /* Protected by wqueue.lock. */
         } wait;
 
         Ns_Cond  cond;
@@ -850,6 +859,14 @@ typedef struct ConnPool {
         Ns_Time  retryafter;
         Ns_Time  fullNoticeTime;
         uint64_t fullNoticeSuppressed;
+        Ns_Time  fullCaptureTime;
+        uint64_t fullCaptureSuppressed;
+        uint64_t fullCaptureSkipped;
+        int      fullCaptureWaiting;
+        bool     fullCaptureEnabled;
+        bool     fullTimingEnabled;
+        int64_t  fullTimingStartUs;
+        unsigned int fullTimingCount;
         int      lowwatermark;
         int      highwatermark;
         bool     rejectoverrun;
@@ -874,6 +891,7 @@ typedef struct ConnPool {
         int       idle;
         int       connsperthread;
         int       creating;
+        int       retiring; /* Idle departures reserved but still counted in current. */
     } threads;
 
     /*
@@ -935,7 +953,7 @@ typedef struct NsServer {
         ConnPool *firstPtr;
         ConnPool *defaultPtr;
         Ns_Thread joinThread;
-        bool shutdown;
+        Ns_AtomicUint32 shutdown;
     } pools;
 
     /*
@@ -1698,6 +1716,7 @@ NS_EXTERN void NsInitRandom(void);
 NS_EXTERN void NsInitRequests(void);
 NS_EXTERN void NsInitSched(void);
 NS_EXTERN void NsInitServers(void);
+NS_EXTERN void NsInitSet(void);
 NS_EXTERN void NsInitSls(void);
 NS_EXTERN void NsInitSockCallback(void);
 NS_EXTERN void NsInitTask(void);
@@ -1726,12 +1745,15 @@ NS_EXTERN void NsSockaddrSort(const struct sockaddr *const *addresses,
                               TCL_SIZE_T *orderPtr) NS_GNUC_NONNULL(1,4);
 
 /*
- * dns.c: Private incremental resolution for timed TCP connects.
+ * dns.c: Private timed and incremental DNS resolution.
  */
 
 typedef struct Ns_DnsRequest Ns_DnsRequest;
 NS_EXTERN Ns_DnsStatus NsGetAddrByHostStatus(Tcl_DString *dsPtr, const char *host, bool all)
     NS_GNUC_NONNULL(1,2);
+NS_EXTERN Ns_ReturnCode NsDnsLookupTimed(Tcl_DString *dsPtr, const char *key,
+                                        bool reverse, bool all, const Ns_Time *deadlinePtr,
+                                        Ns_DnsStatus *statusPtr) NS_GNUC_NONNULL(1,2,5,6);
 NS_EXTERN bool NsDnsGetCached(const char *host, Tcl_DString *dsPtr,
                               Ns_Time *waitPtr, bool *cacheEnabledPtr) NS_GNUC_NONNULL(1,2,3,4);
 NS_EXTERN bool NsDnsStart(const char *host, Tcl_DString *dsPtr,
@@ -2040,7 +2062,7 @@ NS_EXTERN void NsWriterMemStatsLog(uint64_t iter);
 NS_EXTERN void NsDriverStartSpoolers(Driver *drvPtr)
     NS_GNUC_NONNULL(1);
 
-NS_EXTERN void NsStopDrivers(void);
+NS_EXTERN void NsStopDrivers(const Ns_Time *deadlinePtr) NS_GNUC_NONNULL(1);
 NS_EXTERN void NsStopSpoolers(void);
 
 NS_EXTERN void NsWakeupDriver(const Driver *drvPtr) NS_GNUC_NONNULL(1);
@@ -2071,7 +2093,14 @@ NS_EXTERN Ns_ReturnCode NsGetFallbackEncoding(Tcl_Interp *interp, NsServer *serv
 NS_EXTERN void NsGetTraces(Tcl_DString *dsPtr, const NsServer *servPtr) NS_GNUC_NONNULL(1,2);
 NS_EXTERN void NsGetFilters(Tcl_DString *dsPtr, const NsServer *servPtr) NS_GNUC_NONNULL(1,2);
 
-NS_EXTERN Ns_ReturnCode NsRunFilters(Ns_Conn *conn, Ns_FilterType why) NS_GNUC_NONNULL(1);
+typedef struct NsFilterTiming {
+    size_t index;
+    int64_t durationUs;
+} NsFilterTiming;
+
+NS_EXTERN bool NsGetMonotonicTime(Ns_Time *timePtr) NS_GNUC_NONNULL(1);
+NS_EXTERN Ns_ReturnCode NsRunFilters(Ns_Conn *conn, Ns_FilterType why,
+                                    NsFilterTiming *timingPtr) NS_GNUC_NONNULL(1);
 NS_EXTERN void NsRunCleanups(Ns_Conn *conn) NS_GNUC_NONNULL(1);
 NS_EXTERN void NsRunTraces(Ns_Conn *conn) NS_GNUC_NONNULL(1);
 NS_EXTERN void NsRunSelectedTraces(Ns_Conn *conn, const char *traceProcDescription)

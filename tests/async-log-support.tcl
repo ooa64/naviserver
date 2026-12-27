@@ -309,6 +309,14 @@ namespace eval ::asyncLogTest {
         foreach fd [dict keys $fds] {catch {closeLog $fd}}
         if {$reader ne ""} {catch {close $reader};set reader {}}
     }
+    proc detached {scenario} {
+        waitFor {
+            set row [lsearch -inline -index 0 -glob [ns_info threads] -asynclogwriter*-]
+            expr {[llength $row] > 0}
+        } {async writer startup}
+        return [lindex $row 3]
+    }
+
     # Batch contents, visibility, descriptor reuse and native thread exit.
     proc batching {scenario} {
         set directory [ns_config async-log-test directory]
@@ -441,6 +449,19 @@ namespace eval ::asyncLogTest {
         set payload [string repeat x 4194304]
         try {
             switch -- $scenario {
+                stats {
+                    # The FIFO holds the consumer while a second job queues.
+                    ns_asynclogfile write -sanitize 0 $fd tail
+                    set busy [ns_asynclogfile stats]
+                    ::asyncLogTest::drain 4194308
+                    ::asyncLogTest::closeLog $fd
+                    ::asyncLogTest::waitFor {
+                        set idle [ns_asynclogfile stats]
+                        expr {[dict get $idle writing] == 0 && [dict get $idle queued] == 0}
+                    } {async writer idle}
+                    set result [list [expr {[dict get $busy writing] > 0}] \
+                                     [expr {[dict get $busy queued] > 0}]]
+                }
                 close {
                     ::asyncLogTest::start closer [list ns_asynclogfile close $fd] [list $fd]
                     ::asyncLogTest::waitStopped
@@ -580,6 +601,13 @@ namespace eval ::asyncLogTest {
         ns_sleep 600ms
         set path [ns_accesslog file]
         ns_http run -timeout 5s [ns_config async-log-test url]/pending-$scenario
+
+        # The response can arrive before nslog runs its server trace.
+        # Wait for the child's sole worker to finish the request, since
+        # unrelated writes can also satisfy the global queue check below.
+        ::asyncLogTest::waitFor {
+            expr {[dict get [ns_server threads] idle] == 1}
+        } {access log trace completion}
         ::asyncLogTest::waitFor {
             set stats [ns_asynclogfile stats]
             expr {[dict get $stats queued]>0 || [dict get $stats writing]>0}

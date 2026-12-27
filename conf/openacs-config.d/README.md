@@ -91,6 +91,52 @@ oacs_httpport=8080 oacs_httpsport=8443 nsd -t conf/openacs-config.d -f
 Optional instance-specific settings can be placed in a `setupfile`
 sourced early by the bootstrap logic (see `00-bootstrap.tcl`).
 
+## Optional SQLite pool
+
+The SQLite driver and `smtp_sqlite` pool are disabled by default. To enable
+both, add `nsdbsqlite` to `extramodules`, for example in a setup file:
+
+```tcl
+lappend extramodules nsdbsqlite
+```
+
+For an environment override, preserve any other required extra modules:
+
+```sh
+oacs_extramodules="nsstats nsdbsqlite" nsd -t conf/openacs-config.d -f
+```
+
+This requires `nsdbsqlite.so` to be installed in `$homedir/bin`. Enabling it
+also makes `smtp_sqlite` available through `ns_db`; OpenACS's `db_*` API
+continues to use `pool1`, `pool2`, and `pool3`.
+
+## Optional LMDB pool
+
+Build the module by including `nsdblmdb` in `ns_modules` when running
+`install-ns.sh`, or with `get-naviserver-modules.sh -m nsdblmdb -i` in
+a Docker build environment. Both helpers build the LMDB variant of
+`nsdbbdb`. Use a driver revision that resolves relative LMDB datasources
+under `$homedir/data/lmdb`.
+
+Add `nsdblmdb` to `extramodules` to enable the driver, the
+`throttle_lmdb` pool in `ns_db`, and LMDB checkpoints in a request
+monitor that reads `checkpointpool` from
+`ns/server/$server/acs/xotcl-request-monitor`:
+
+```tcl
+lappend extramodules nsdblmdb
+```
+
+The pool's `datasource throttle-lmdb` opens
+`$homedir/data/lmdb/throttle-lmdb`. Create that directory on persistent
+storage, owned by the NaviServer user with mode `0700`. The `mapsize`
+in `ns/db/driver/lmdb` is the default for each environment. The example
+uses a 1 GB map.
+
+If an existing installation stores checkpoints in
+`$serverroot/throttle-lmdb`, keep its absolute `datasource` to continue
+using that directory.
+
 ## Notes
 
 * The fragment structure is an ordering recommendation.  Only the

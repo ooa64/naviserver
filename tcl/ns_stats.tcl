@@ -48,7 +48,8 @@ proc ::ns::stats::linuxBackupSnapshot {archivePrefix {procRoot /proc}} {
     set result [dict create configured [expr {$archivePrefix ne ""}] available false \
                     active false processCount 0 blockedCount 0]
     if {$archivePrefix eq "" || ![string equal -nocase Linux $::tcl_platform(os)]
-        || ![string match {/*} $archivePrefix] || ![file isdirectory $procRoot]} {
+        || ![string match {/*} $archivePrefix] || ![string match {/*} $procRoot]
+        || ![file isdirectory $procRoot]} {
         return $result
     }
     dict set result available true
@@ -851,7 +852,8 @@ proc ::ns::stats::defineClass {name args} {
         dict set result linuxNetwork $linuxNetwork
         dict set result availability linuxNetwork [expr {$linuxNetwork ne ""}]
         set backupPrefix [ns_config ns/stats backupArchivePrefix {}]
-        if {[catch {::ns::stats::linuxBackupSnapshot $backupPrefix} backup]} {
+        set backupProcRoot [ns_config ns/stats backupProcRoot /proc]
+        if {[catch {::ns::stats::linuxBackupSnapshot $backupPrefix $backupProcRoot} backup]} {
             set backup [dict create configured [expr {$backupPrefix ne ""}] \
                             available false active false processCount 0 blockedCount 0]
         }
@@ -1657,6 +1659,19 @@ proc ::ns::stats::defineClass {name args} {
                 set pair [nsv_get ns_stats pair]
                 set previous [expr {$pair eq "" ? "" : [dict get $pair raw]}]
                 set sample [:calculate $current $previous [dict get $state interval] [dict get $state instance]]
+                # Only the periodic sampler advances the shared queue-peak baseline.
+                dict for {s serverEntry} [dict get $current servers] {
+                    foreach p [dict keys [dict get $serverEntry pools]] {
+                        set pool [expr {$p eq "default" ? "" : $p}]
+                        if {![catch {ns_server -server $s -pool $pool waiting -resetpeak} peak]} {
+                            set path [list servers $s pools $p gauges waitingPeak]
+                            dict set current {*}$path $peak
+                            if {[dict get $sample sampling ready] && [dict exists $previous {*}$path]} {
+                                dict set sample {*}$path $peak
+                            }
+                        }
+                    }
+                }
                 set threshold [ns_config -int -min 1 ns/stats storageStallThresholdMs 20]
                 dict set sample storageStalls [:storageStallRecords $sample $threshold]
                 :retainStorageStalls $sample

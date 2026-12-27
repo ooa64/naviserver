@@ -385,6 +385,9 @@ ns_section ns/parameters {
     #
     # ns_param concurrentinterpcreate false ;# default: true
 
+    # Limit concurrent blueprint updates for existing interpreters after a reload.
+    # ns_param maxconcurrentupdates 5 ;# default: 1000 (effectively disables the limit)
+
     # Enforce sequential thread initialization. This is usually not
     # desirable, but can help when investigating rare crashes or when
     # debugging with tools like valgrind.
@@ -860,9 +863,18 @@ ns_section ns/db/drivers {
             # ns_param pgbin "/usr/lib/postgresql/18/bin/"
         }
     }
+}
 
-    # Add optionally further db drivers here
-    # ns_param sqlite nsdbsqlite.so
+ns_section ns/db/drivers {
+    # Optional SQLite driver, enabled together with the smtp_sqlite pool.
+    if {"nsdbsqlite" in $extramodules} {
+        ns_param sqlite nsdbsqlite.so
+    }
+
+    # Optional LMDB driver, can be used with the request monitor
+    if {"nsdblmdb" in $extramodules} {
+        ns_param lmdb nsdblmdb.so
+    }
 }
 
 
@@ -935,16 +947,35 @@ ns_section ns/db/pool/pool3 {
 }
 
 #
-# Optional pool for sqlite
+# Optional SQLite pool, disabled unless nsdbsqlite is in extramodules.
 #
-ns_section ns/db/pools {
-    ns_param smtp_sqlite "SMTP SQLite"
+if {"nsdbsqlite" in $extramodules} {
+    ns_section ns/db/pools {
+        ns_param smtp_sqlite "SMTP SQLite"
+    }
+    ns_section ns/db/pool/smtp_sqlite {
+        ns_param driver      sqlite
+        ns_param datasource  mail.db   ;# DB will be created per default under HOME/data/sqlite/
+        ns_param connections 1
+        ns_param logsqlerrors $debug
+    }
 }
-ns_section ns/db/pool/smtp_sqlite {
-    ns_param driver      sqlite
-    ns_param datasource  mail.db   ;# DB will be created per default under HOME/data/sqlite/
-    ns_param connections 1
-    ns_param logsqlerrors $debug
+
+#
+# Optional LMDB pool for request-monitor checkpoints.
+#
+if {"nsdblmdb" in $extramodules} {
+    ns_section ns/db/driver/lmdb {
+        ns_param mapsize   1GB  ;# Default map size for each environment.
+    }
+    ns_section ns/db/pools {
+        ns_param throttle_lmdb "Request Monitor LMDB"
+    }
+    ns_section ns/db/pool/throttle_lmdb {
+        ns_param driver      lmdb
+        ns_param datasource  throttle-lmdb
+        ns_param connections 1
+    }
 }
 
 #---------------------------------------------------------------------
@@ -1491,8 +1522,14 @@ ns_section ns/server/$server/modules {
 
 # Pools available through NaviServer's ns_db API.
 ns_section ns/server/$server/db {
-    ns_param pools       pool1,pool2,pool3
-    # ns_param pools     pool1,pool2,pool3,smtp_sqlite
+    set db_pools {pool1 pool2 pool3}
+    if {"nsdbsqlite" in $extramodules} {
+        lappend db_pools smtp_sqlite
+    }
+    if {"nsdblmdb" in $extramodules} {
+        lappend db_pools throttle_lmdb
+    }
+    ns_param pools       [join $db_pools ,]
     ns_param defaultpool pool1
 }
 
@@ -1860,6 +1897,12 @@ ns_section ns/server/$server/acs/acs-mail-lite {
 
 ns_section ns/server/$server/acs/acs-api-browser {
     # ns_param IncludeCallingInfo true    ;# useful mostly on development instances
+}
+
+if {"nsdblmdb" in $extramodules} {
+    ns_section ns/server/$server/acs/xotcl-request-monitor {
+        ns_param checkpointpool throttle_lmdb
+    }
 }
 
 #---------------------------------------------------------------------

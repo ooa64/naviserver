@@ -287,6 +287,7 @@ NsInitServer(const char *server, Ns_ServerInitProc *initProc)
      */
 
     servPtr = ns_calloc(1u, sizeof(NsServer));
+    Ns_AtomicUint32Init(&servPtr->pools.shutdown, 0u);
 
     servPtr->server = server;
 
@@ -669,6 +670,7 @@ CreatePool(NsServer *servPtr, const char *pool)
                            &poolPtr->threads.timeout);
 
     poolPtr->wqueue.rejectoverrun = Ns_ConfigBool(section, "rejectoverrun", NS_FALSE);
+    poolPtr->wqueue.fullTimingEnabled = Ns_ConfigBool(section, "poolfulldiagnostics", NS_FALSE);
     Ns_ConfigTimeUnitRange(section, "retryafter", "5s", 0, 0, INT_MAX, 0,
                            &poolPtr->wqueue.retryafter);
     if (poolPtr->wqueue.retryafter.sec < 1 && poolPtr->wqueue.retryafter.usec > 0) {
@@ -693,6 +695,8 @@ CreatePool(NsServer *servPtr, const char *pool)
         connPtr->nextPtr = (n + 1 < maxconns) ? &connBufPtr[n + 1] : NULL;
 
         Ns_AtomicUint32Init(&connPtr->state, (uint32_t)NS_CONN_STATE_PREPARING);
+        Ns_AtomicUint64Init(&connPtr->activeRunStart, 0u);
+        Ns_AtomicUint64Init(&connPtr->activeWorkEnd, 0u);
 
         if (servPtr->compress.enable
             && servPtr->compress.preinit) {

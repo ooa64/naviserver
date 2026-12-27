@@ -47,9 +47,18 @@ ns_section ns/db/drivers {
             # ns_param pgbin "/usr/lib/postgresql/18/bin/"
         }
     }
+}
 
-    # Add optionally further db drivers here
-    # ns_param sqlite nsdbsqlite.so
+ns_section ns/db/drivers {
+    # Optional SQLite driver, enabled together with the smtp_sqlite pool.
+    if {"nsdbsqlite" in $extramodules} {
+        ns_param sqlite nsdbsqlite.so
+    }
+
+    # Optional LMDB driver, can be used with the request monitor
+    if {"nsdblmdb" in $extramodules} {
+        ns_param lmdb nsdblmdb.so
+    }
 }
 
 
@@ -122,16 +131,35 @@ ns_section ns/db/pool/pool3 {
 }
 
 #
-# Optional pool for sqlite
+# Optional SQLite pool, disabled unless nsdbsqlite is in extramodules.
 #
-ns_section ns/db/pools {
-    ns_param smtp_sqlite "SMTP SQLite"
+if {"nsdbsqlite" in $extramodules} {
+    ns_section ns/db/pools {
+        ns_param smtp_sqlite "SMTP SQLite"
+    }
+    ns_section ns/db/pool/smtp_sqlite {
+        ns_param driver      sqlite
+        ns_param datasource  mail.db   ;# DB will be created per default under HOME/data/sqlite/
+        ns_param connections 1
+        ns_param logsqlerrors $debug
+    }
 }
-ns_section ns/db/pool/smtp_sqlite {
-    ns_param driver      sqlite
-    ns_param datasource  mail.db   ;# DB will be created per default under HOME/data/sqlite/
-    ns_param connections 1
-    ns_param logsqlerrors $debug
+
+#
+# Optional LMDB pool for request-monitor checkpoints.
+#
+if {"nsdblmdb" in $extramodules} {
+    ns_section ns/db/driver/lmdb {
+        ns_param mapsize   1GB  ;# Default map size for each environment.
+    }
+    ns_section ns/db/pools {
+        ns_param throttle_lmdb "Request Monitor LMDB"
+    }
+    ns_section ns/db/pool/throttle_lmdb {
+        ns_param driver      lmdb
+        ns_param datasource  throttle-lmdb
+        ns_param connections 1
+    }
 }
 
 #---------------------------------------------------------------------

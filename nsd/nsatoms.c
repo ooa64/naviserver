@@ -326,6 +326,7 @@ InitCoreAtomSpecs(void)
     atoms[NS_ATOM_anchor].name           = "anchor";         atoms[NS_ATOM_anchor].len = 6;
     atoms[NS_ATOM_argon2].name           = "argon2";         atoms[NS_ATOM_argon2].len = 6;
     atoms[NS_ATOM_assertions].name       = "assertions";     atoms[NS_ATOM_assertions].len = 10;
+    atoms[NS_ATOM_at].name               = "at";             atoms[NS_ATOM_at].len = 2;
     atoms[NS_ATOM_authority].name        = "authority";      atoms[NS_ATOM_authority].len = 9;
     atoms[NS_ATOM_baseTypes].name        = "baseTypes";      atoms[NS_ATOM_baseTypes].len = 9;
     atoms[NS_ATOM_batchVersion].name     = "batchVersion";   atoms[NS_ATOM_batchVersion].len = 12;
@@ -389,10 +390,12 @@ InitCoreAtomSpecs(void)
     atoms[NS_ATOM_extraheaders].name     = "extraheaders";   atoms[NS_ATOM_extraheaders].len = 12;
     atoms[NS_ATOM_file].name             = "file";           atoms[NS_ATOM_file].len = 4;
     atoms[NS_ATOM_filename].name         = "filename";       atoms[NS_ATOM_filename].len = 8;
+    atoms[NS_ATOM_filter].name           = "filter";         atoms[NS_ATOM_filter].len = 6;
     atoms[NS_ATOM_filterTime].name       = "filterTime";     atoms[NS_ATOM_filterTime].len = 10;
     atoms[NS_ATOM_fin].name              = "fin";            atoms[NS_ATOM_fin].len = 3;
     atoms[NS_ATOM_final].name            = "final";          atoms[NS_ATOM_final].len = 5;
     atoms[NS_ATOM_fingerprint].name      = "fingerprint";    atoms[NS_ATOM_fingerprint].len = 11;
+    atoms[NS_ATOM_finishing].name        = "finishing";      atoms[NS_ATOM_finishing].len = 9;
     atoms[NS_ATOM_firstline].name        = "firstline";      atoms[NS_ATOM_firstline].len = 9;
     atoms[NS_ATOM_flags].name            = "flags";          atoms[NS_ATOM_flags].len = 5;
     atoms[NS_ATOM_format].name           = "format";         atoms[NS_ATOM_format].len = 6;
@@ -430,6 +433,7 @@ InitCoreAtomSpecs(void)
     atoms[NS_ATOM_location].name         = "location";       atoms[NS_ATOM_location].len = 8;
     atoms[NS_ATOM_major].name            = "major";          atoms[NS_ATOM_major].len = 5;
     atoms[NS_ATOM_malformed].name        = "malformed";      atoms[NS_ATOM_malformed].len = 9;
+    atoms[NS_ATOM_maxConnections].name   = "maxConnections"; atoms[NS_ATOM_maxConnections].len = 14;
     atoms[NS_ATOM_maxLineBytes].name     = "maxLineBytes";   atoms[NS_ATOM_maxLineBytes].len = 12;
     atoms[NS_ATOM_maxentry].name         = "maxentry";       atoms[NS_ATOM_maxentry].len = 8;
     atoms[NS_ATOM_maxsize].name          = "maxsize";        atoms[NS_ATOM_maxsize].len = 7;
@@ -466,6 +470,7 @@ InitCoreAtomSpecs(void)
     atoms[NS_ATOM_peerAddress].name      = "peerAddress";    atoms[NS_ATOM_peerAddress].len = 11;
     atoms[NS_ATOM_pem].name              = "pem";            atoms[NS_ATOM_pem].len = 3;
     atoms[NS_ATOM_pending].name          = "pending";        atoms[NS_ATOM_pending].len = 7;
+    atoms[NS_ATOM_phase].name            = "phase";          atoms[NS_ATOM_phase].len = 5;
     atoms[NS_ATOM_phaseTimingAvailable].name = "phaseTimingAvailable"; atoms[NS_ATOM_phaseTimingAvailable].len = 20;
     atoms[NS_ATOM_phaseTimingReason].name = "phaseTimingReason"; atoms[NS_ATOM_phaseTimingReason].len = 17;
     atoms[NS_ATOM_phrase].name           = "phrase";         atoms[NS_ATOM_phrase].len = 6;
@@ -473,6 +478,7 @@ InitCoreAtomSpecs(void)
     atoms[NS_ATOM_pool].name             = "pool";           atoms[NS_ATOM_pool].len = 4;
     atoms[NS_ATOM_port].name             = "port";           atoms[NS_ATOM_port].len = 4;
     atoms[NS_ATOM_port].name             = "port";           atoms[NS_ATOM_port].len = 4;
+    atoms[NS_ATOM_preparing].name        = "preparing";      atoms[NS_ATOM_preparing].len = 9;
     atoms[NS_ATOM_prefix].name           = "prefix";         atoms[NS_ATOM_prefix].len = 6;
     atoms[NS_ATOM_preload].name          = "preload";        atoms[NS_ATOM_preload].len = 7;
     atoms[NS_ATOM_present].name          = "present";        atoms[NS_ATOM_present].len = 7;
@@ -484,8 +490,10 @@ InitCoreAtomSpecs(void)
     atoms[NS_ATOM_proxied].name          = "proxied";        atoms[NS_ATOM_proxied].len = 7;
     atoms[NS_ATOM_public].name           = "public";         atoms[NS_ATOM_public].len = 6;
     atoms[NS_ATOM_query].name            = "query";          atoms[NS_ATOM_query].len = 5;
+    atoms[NS_ATOM_queue].name            = "queue";          atoms[NS_ATOM_queue].len = 5;
     atoms[NS_ATOM_queueTime].name        = "queueTime";      atoms[NS_ATOM_queueTime].len = 9;
     atoms[NS_ATOM_queued].name           = "queued";         atoms[NS_ATOM_queued].len = 6;
+    atoms[NS_ATOM_queues].name           = "queues";         atoms[NS_ATOM_queues].len = 6;
     atoms[NS_ATOM_quic].name             = "quic";           atoms[NS_ATOM_quic].len = 4;
     atoms[NS_ATOM_raw].name              = "raw";            atoms[NS_ATOM_raw].len = 3;
     atoms[NS_ATOM_readOffset].name       = "readOffset";     atoms[NS_ATOM_readOffset].len = 10;
@@ -499,6 +507,7 @@ InitCoreAtomSpecs(void)
     atoms[NS_ATOM_referer].name          = "referer";        atoms[NS_ATOM_referer].len = 7;
     atoms[NS_ATOM_refinement].name       = "refinement";     atoms[NS_ATOM_refinement].len = 10;
     atoms[NS_ATOM_refinements].name      = "refinements";    atoms[NS_ATOM_refinements].len = 11;
+    atoms[NS_ATOM_rejectOverrun].name    = "rejectOverrun";  atoms[NS_ATOM_rejectOverrun].len = 13;
     atoms[NS_ATOM_remaining_days].name   = "remaining_days"; atoms[NS_ATOM_remaining_days].len = 14;
     atoms[NS_ATOM_replybodysize].name    = "replybodysize";  atoms[NS_ATOM_replybodysize].len = 13;
     atoms[NS_ATOM_replylength].name      = "replylength";    atoms[NS_ATOM_replylength].len = 11;
@@ -516,6 +525,7 @@ InitCoreAtomSpecs(void)
     atoms[NS_ATOM_responseBytes].name    = "responseBytes";  atoms[NS_ATOM_responseBytes].len = 13;
     atoms[NS_ATOM_rows].name             = "rows";           atoms[NS_ATOM_rows].len = 4;
     atoms[NS_ATOM_rsa].name              = "rsa";            atoms[NS_ATOM_rsa].len = 3;
+    atoms[NS_ATOM_run].name              = "run";            atoms[NS_ATOM_run].len = 3;
     atoms[NS_ATOM_runTime].name          = "runTime";        atoms[NS_ATOM_runTime].len = 7;
     atoms[NS_ATOM_running].name          = "running";        atoms[NS_ATOM_running].len = 7;
     atoms[NS_ATOM_runtimeVersionNumber].name = "runtimeVersionNumber"; atoms[NS_ATOM_runtimeVersionNumber].len = 20;
@@ -540,6 +550,7 @@ InitCoreAtomSpecs(void)
     atoms[NS_ATOM_signature].name        = "signature";      atoms[NS_ATOM_signature].len = 9;
     atoms[NS_ATOM_size_dynamic].name     = "size_dynamic";   atoms[NS_ATOM_size_dynamic].len = 12;
     atoms[NS_ATOM_size_static].name      = "size_static";    atoms[NS_ATOM_size_static].len = 11;
+    atoms[NS_ATOM_skipped].name          = "skipped";        atoms[NS_ATOM_skipped].len = 7;
     atoms[NS_ATOM_slot].name             = "slot";           atoms[NS_ATOM_slot].len = 4;
     atoms[NS_ATOM_sm2].name              = "sm2";            atoms[NS_ATOM_sm2].len = 3;
     atoms[NS_ATOM_snapshotEnd].name      = "snapshotEnd";    atoms[NS_ATOM_snapshotEnd].len = 11;
@@ -557,6 +568,7 @@ InitCoreAtomSpecs(void)
     atoms[NS_ATOM_subject].name          = "subject";        atoms[NS_ATOM_subject].len = 7;
     atoms[NS_ATOM_suffix].name           = "suffix";         atoms[NS_ATOM_suffix].len = 6;
     atoms[NS_ATOM_supported].name        = "supported";      atoms[NS_ATOM_supported].len = 9;
+    atoms[NS_ATOM_suppressed].name       = "suppressed";     atoms[NS_ATOM_suppressed].len = 10;
     atoms[NS_ATOM_system_malloc].name    = "system_malloc";  atoms[NS_ATOM_system_malloc].len = 13;
     atoms[NS_ATOM_tag].name              = "tag";            atoms[NS_ATOM_tag].len = 3;
     atoms[NS_ATOM_tail].name             = "tail";           atoms[NS_ATOM_tail].len = 4;
@@ -591,8 +603,9 @@ InitCoreAtomSpecs(void)
     atoms[NS_ATOM_version].name          = "version";        atoms[NS_ATOM_version].len = 7;
     atoms[NS_ATOM_views].name            = "views";          atoms[NS_ATOM_views].len = 5;
     atoms[NS_ATOM_waiting].name          = "waiting";        atoms[NS_ATOM_waiting].len = 7;
-    atoms[NS_ATOM_writing].name          = "writing";        atoms[NS_ATOM_writing].len = 7;
     atoms[NS_ATOM_with_deprecated].name  = "with_deprecated"; atoms[NS_ATOM_with_deprecated].len = 15;
+    atoms[NS_ATOM_workers].name          = "workers";        atoms[NS_ATOM_workers].len = 7;
+    atoms[NS_ATOM_writing].name          = "writing";        atoms[NS_ATOM_writing].len = 7;
     atoms[NS_ATOM_x25519].name           = "x25519";         atoms[NS_ATOM_x25519].len = 6;
     atoms[NS_ATOM_x448].name             = "x448";           atoms[NS_ATOM_x448].len = 4;
     atoms[NS_ATOM_x].name                = "x";              atoms[NS_ATOM_x].len = 1;
