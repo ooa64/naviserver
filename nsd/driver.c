@@ -1078,6 +1078,10 @@ void NsDriverMapVirtualServers(void)
                      * without the port.
                      */
                     if (providedPort == drvPtr->defport) {
+                        if (writableHost[0] == '[') {
+                            writableHost[portStart - writableHost - 2] = ']';
+                            hostName = writableHost;
+                        }
                         ServerMapEntryAdd(dsPtr, hostName, servPtr, drvPtr, ctx,
                                           (bool)STREQ(defserver, server));
                     }
@@ -4051,7 +4055,8 @@ static SockState
 ChunkedDecode(Request *reqPtr, bool update)
 {
     const Tcl_DString *bufPtr;
-    const char        *end, *chunkStart;
+    const char        *end;
+    char              *chunkStart;
     SockState          result = SOCK_MORE;
 
     NS_NONNULL_ASSERT(reqPtr != NULL);
@@ -4959,15 +4964,18 @@ EndOfHeader(Sock *sockPtr, size_t *contentOffsetPtr)
         int success = ns_inet_pton((struct sockaddr *)&sockPtr->clientsa, s);
 
         if (success <= 0) {
-            char *comma = strchr(s, INTCHAR(','));
+            const char *comma = strchr(s, INTCHAR(','));
             /*
              * When multiple IP addresses are provided, the first one is
              * the one of the client.
              */
             if (comma != NULL) {
-                *comma = '\0';
-                success = ns_inet_pton((struct sockaddr *)&sockPtr->clientsa, s);
-                *comma = ',';
+                Tcl_DString firstAddress;
+
+                Tcl_DStringInit(&firstAddress);
+                Tcl_DStringAppend(&firstAddress, s, (int)(comma - s));
+                success = ns_inet_pton((struct sockaddr *)&sockPtr->clientsa, firstAddress.string);
+                Tcl_DStringFree(&firstAddress);
             }
             if (success <= 0) {
                 Ns_Log(Warning, "invalid content in X-Forwarded-For header: '%s'", s);
