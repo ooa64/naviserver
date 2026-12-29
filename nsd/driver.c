@@ -1114,6 +1114,15 @@ void NsDriverMapVirtualServers(void)
                      * without the port.
                      */
                     if (providedPort == drvPtr->defport) {
+                        /*
+                         * The parser removes the closing bracket from a
+                         * literal and points hostName inside the brackets.
+                         * Restore it while keeping the port delimiter NUL.
+                         */
+                        if (writableHost[0] == '[') {
+                            writableHost[portStart - writableHost - 2] = ']';
+                            hostName = writableHost;
+                        }
                         (void)ServerMapEntryAdd(dsPtr, hostName, servPtr, drvPtr, ctx,
                                                 (bool)STREQ(defserver, server));
                     }
@@ -2359,6 +2368,7 @@ NsDriverRecv(Sock *sockPtr, struct iovec *bufs, int nbufs, Ns_Time *timeoutPtr)
     NS_NONNULL_ASSERT(sockPtr != NULL);
 
     drvPtr = sockPtr->drvPtr;
+    sockPtr->recvErrorReported = NS_FALSE;
 
     if (likely(drvPtr->recvProc != NULL)) {
         result = (*drvPtr->recvProc)((Ns_Sock *) sockPtr, bufs, nbufs, timeoutPtr, 0u);
@@ -2690,7 +2700,7 @@ DriverThread(void *arg)
     char           charBuffer[1], drain[1024];
     int            pollTimeout;
     TCL_SIZE_T     nrBindaddrs = 0;
-    bool           stopping;
+    bool           stopping, bufferedInput = NS_FALSE;
     unsigned int   flags;
     Sock          *sockPtr, *nextPtr, *closePtr = NULL, *waitPtr = NULL, *readPtr = NULL;
     PollData       pdata;
@@ -2844,7 +2854,8 @@ DriverThread(void *arg)
             }
         }
 
-        nrWaiting = PollWait(&pdata, pollTimeout);
+        nrWaiting = PollWait(&pdata, bufferedInput ? 0 : pollTimeout);
+        bufferedInput = NS_FALSE;
         reanimation = PollIn(&pdata, 0);
 
         Ns_Log(DriverDebug, "=== PollWait returned %d, trigger[0] %d", nrWaiting, reanimation);
@@ -2995,19 +3006,25 @@ DriverThread(void *arg)
                         if (Ns_ErrorCodeGetErrno(sockPtr->recvErrno, &sockerrno)
                             && sockerrno != 0) {
                             drvPtr->stats.errors++;
+                            if (!sockPtr->recvErrorReported) {
+                                const bool peerAbort =
+                                    sockerrno == NS_ECONNRESET
+                                    || sockerrno == NS_ECONNABORTED
+                                    || sockerrno == EPIPE;
 
-                            Ns_Log(Warning,
-                                   "sockread returned unexpected result %s (err %s); "
-                                   "close socket (%d)",
-                                   GetSockStateName(s),
-                                   strerror(sockerrno),
-                                   sockPtr->sock);
+                                /*
+                                 * Match NsDriverSend(): peer disconnects are
+                                 * routine, no need to warn.
+                                 */
+                                Ns_Log(peerAbort ? Ns_LogRequestDebug : Warning,
+                                       "sockread returned unexpected result %s (err %s); "
+                                       "close socket (%d)",
+                                       GetSockStateName(s),
+                                       strerror(sockerrno),
+                                       sockPtr->sock);
+                            }
                         }
 
-                        /*
-                         * A non-system TLS error is already reported by the TLS receive
-                         * implementation with its OpenSSL error code.
-                         */
                         SockRelease(sockPtr, s, sockerrno);
                         break;
                     }
@@ -3197,6 +3214,14 @@ DriverThread(void *arg)
                        (int64_t)drvPtr->keepwait.sec, drvPtr->keepwait.usec,
                        sockPtr->sock);
 
+                /*
+                 * The driver owns the socket again.  RequestFree() may
+                 * have saved pipelined input in the request buffer.  Do
+                 * not wait for another read event to process those bytes.
+                 */
+                if (sockPtr->reqPtr != NULL && sockPtr->reqPtr->leftover > 0u) {
+                    bufferedInput = NS_TRUE;
+                }
                 SockTimeout(sockPtr, &now, &drvPtr->keepwait);
                 Push(sockPtr, readPtr);
             } else {
@@ -4383,7 +4408,8 @@ static SockState
 ChunkedDecode(Request *reqPtr, bool update)
 {
     const Tcl_DString *bufPtr;
-    const char        *end, *chunkStart;
+    const char        *end;
+    char              *chunkStart;
     SockState          result = SOCK_MORE;
 
     NS_NONNULL_ASSERT(reqPtr != NULL);
