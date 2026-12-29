@@ -281,6 +281,7 @@ typedef struct SpoolerQueue {
     NS_SOCKET            pipe[2];     /* Trigger to wakeup WriterThread/SpoolerThread */
     Ns_Mutex             lock;        /* Lock around spooled list */
     Ns_Cond              cond;        /* Cond for stopped flag */
+    Ns_AtomicUint32      wakePending; /* Driver writer hint: submissions or shutdown */
     Ns_Thread            thread;      /* Running WriterThread/Spoolerthread */
     int                  id;          /* Queue id */
     int                  queuesize;   /* Number of active sockets in the queue */
@@ -439,9 +440,9 @@ typedef struct {
     SpoolerQueue *curPtr;               /* Current spooler thread */
     int threads;                        /* Number of spooler threads to run */
     struct {
-        size_t queued;   /* Sockets queued for a spooler thread but not yet active. */
-        size_t reading;  /* Sockets currently on spooler read lists. */
-        size_t waiting;  /* Sockets waiting for queueing into a connection pool. */
+        Ns_AtomicUint32 queued;   /* Sockets queued for a spooler thread but not yet active. */
+        Ns_AtomicUint32 reading;  /* Sockets currently on spooler read lists. */
+        Ns_AtomicUint32 waiting;  /* Sockets waiting for queueing into a connection pool. */
     } stats;
 } DrvSpooler;
 
@@ -455,8 +456,8 @@ typedef struct {
     int                 rateLimit;      /* Limit transmission rate in KB/s for a writer job */
     NsWriterStreamState doStream;       /* Activate writer for HTML streaming */
     struct {
-        size_t queued;   /* Writer jobs queued for a writer thread but not yet active. */
-        size_t writing;  /* Writer jobs currently active in writer threads. */
+        Ns_AtomicUint32 queued;  /* Writer jobs queued but not yet active. */
+        Ns_AtomicUint32 writing; /* Writer jobs currently active. */
     } stats;
 } DrvWriter;
 
@@ -534,7 +535,7 @@ typedef struct Driver {
     int maxline;                        /* Maximum request line size */
     int maxheaders;                     /* Maximum number of request headers */
     Tcl_WideInt readahead;              /* Maximum request size in memory */
-    int queuesize;                      /* Current number of sockets in the queue */
+    Ns_AtomicUint32 queuesize;          /* Sockets accepted but not yet released */
     int maxqueuesize;                   /* Maximum number of sockets in the queue */
     int acceptsize;                     /* Number requests to accept at once */
     int sockacceptlog;                  /* Report, when more than this sockets are received in one step */
@@ -559,7 +560,7 @@ typedef struct Driver {
     struct {
         Tcl_WideInt spooled;            /* Spooled incoming requests .. */
         Tcl_WideInt partial;            /* Partial operations */
-        Tcl_WideInt received;           /* Received requests */
+        Ns_AtomicUint64 received;       /* Requests counted by driver and spooler threads */
         Tcl_WideInt errors;             /* Dropped requests due to errors */
         /*
          * Current driver-thread state. These are gauges, not cumulative counters.
@@ -633,6 +634,7 @@ typedef struct Sock {
     Ns_SockState        recvSockState;    /* Results from the last recv operation */
     int                 tfd;              /* File descriptor with request contents */
     bool                keep;             /* Keep alive handling */
+    bool                recvErrorReported; /* Receive callback logged this failure */
     ssize_t             sendRejected;     /* handling of SSL_ERROR_WANT_WRITE */
     void               *sendRejectedBase; /* for retransmitting in case of SSL_ERROR_WANT_WRITE */
     unsigned int        deliveryRefs;     /* Nr of delivery objects/threads that may invoke sendProc */
@@ -781,6 +783,7 @@ typedef enum {
     connThread_warmup,
     connThread_ready,
     connThread_idle,
+    connThread_assigned,
     connThread_busy,
     connThread_dead
 } ConnThreadState;
@@ -791,7 +794,7 @@ typedef struct ConnThreadArg {
     Ns_Cond               cond;        /* Cond for signaling this conn thread */
     Ns_Mutex              lock;
     struct ConnThreadArg *nextPtr;     /* used for the conn thread queue */
-    ConnThreadState       state;
+    Ns_AtomicUint32       state;
 } ConnThreadArg;
 
 /*
@@ -816,7 +819,7 @@ typedef struct ConnPool {
         struct {
             Conn *firstPtr;
             Conn *lastPtr;
-            int   num;
+            Ns_AtomicUint32 num;
         } wait;
 
         Ns_Cond  cond;
@@ -848,6 +851,7 @@ typedef struct ConnPool {
         int       idle;
         int       connsperthread;
         int       creating;
+        int       retiring; /* Idle departures reserved but still counted in current. */
     } threads;
 
     /*
@@ -909,7 +913,7 @@ typedef struct NsServer {
         ConnPool *firstPtr;
         ConnPool *defaultPtr;
         Ns_Thread joinThread;
-        bool shutdown;
+        Ns_AtomicUint32 shutdown;
     } pools;
 
     /*
@@ -1670,6 +1674,7 @@ NS_EXTERN void NsInitRandom(void);
 NS_EXTERN void NsInitRequests(void);
 NS_EXTERN void NsInitSched(void);
 NS_EXTERN void NsInitServers(void);
+NS_EXTERN void NsInitSet(void);
 NS_EXTERN void NsInitSls(void);
 NS_EXTERN void NsInitSockCallback(void);
 NS_EXTERN void NsInitTask(void);

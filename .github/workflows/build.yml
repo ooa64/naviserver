@@ -23,15 +23,15 @@ jobs:
         include:
           - os: ubuntu-latest
             compiler: gcc-14
-            tcltag: core-8-6-18
+            tcltag: core-8-6-19
             nsf_version: 2.3.0
             tdom_version: 0.9.1
             with_deprecated: 1
 
           - os: ubuntu-22.04
             compiler: gcc
-            tcltag: core-8-6-18
-            nsf_version: 2.4.0
+            tcltag: core-8-6-19
+            nsf_version: 2.5.0
             tdom_version: 0.9.6
             with_deprecated: 0
 
@@ -39,7 +39,7 @@ jobs:
             compiler: gcc-12
             tcltag: core-8-7-a5
             ns_modules: nsdbpg nsdbi nsdbipg nsudp nscoap nssmtpd nsauthpam
-            nsf_version: 2.4.0
+            nsf_version: 2.5.0
             tdom_version: 0.9.5
             with_deprecated: 1
 
@@ -62,7 +62,7 @@ jobs:
 
           - os: ubuntu-latest
             compiler: gcc-14
-            tcltag: 9.0.4
+            tcltag: 9.0.5
             nsf_version: HEAD
             tcllib_version: "2.0"
             ns_modules: nsdbpg nsdbi nsdbipg nsudp nscoap nssmtpd nsloopctl nsauthpam
@@ -94,6 +94,9 @@ jobs:
           #sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
           sudo apt-get update
           packages=("$CC")
+          if [[ "$TCLTAG" == 9.0.5 ]]; then
+            packages+=(gdb)
+          fi
           if [[ ${NS_MODULES:-} =~ (^|[[:space:]])nsauthpam($|[[:space:]]) ]]; then
             packages+=(libpam0g-dev)
           fi
@@ -203,8 +206,20 @@ jobs:
       #    EOF
           
       - name: Regression test
+        #if: matrix.tcltag != '9.0.5'
         run: |
           make test
+
+      - name: Regression test with GDB
+        if: matrix.tcltag == '9.0.5'
+        run: |
+          make all test-certificates
+          export LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8 OPENSSL=openssl
+          export LD_LIBRARY_PATH="$PWD/nsd:$PWD/nsthread:$PWD/nsdb:$PWD/nsproxy${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          gdb --nx --batch --return-child-result \
+            -ex 'handle SIGPIPE nostop noprint pass' \
+            -ex run -ex 'thread apply all bt' \
+            --args ./nsd/nsd -c -d -t "$PWD/tests/test.nscfg" "$PWD/tests/all.tcl"
 
 # Reference of the GitHub runner images with the supported packages and versions
 # https://github.com/actions/runner-images
